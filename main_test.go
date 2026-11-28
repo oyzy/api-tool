@@ -44,7 +44,7 @@ func TestMain(m *testing.M) {
 func open(t *testing.T, m *model) *app.Driver {
 	t.Helper()
 	page := ui.NewPage(ui.PageConfig{View: m.page, Theme: &m.theme})
-	cfg := page.Config(config())
+	cfg := page.Config(config(m))
 	m.inv = cfg.Invalidator
 	driver, err := app.NewDriver(cfg, nil)
 	if err != nil {

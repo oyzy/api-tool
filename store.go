@@ -124,6 +124,9 @@ type storeData struct {
 	TimeoutSec  int            `json:"timeoutSec"` // request timeout in seconds; 0 = 30
 	MockRules   []mockRule     `json:"mockRules"`  // the built-in mock server's canned endpoints
 	MockPort    int            `json:"mockPort"`   // the mock server's port; 0 = 18888
+	Sidebar     string         `json:"sidebar"`    // the sidebar tab the last session ended on
+	SplitSide   int            `json:"splitSide"`  // the sidebar pane's width, in pixels
+	SplitMain   int            `json:"splitMain"`  // the editor/response split's position
 }
 
 // mockRule is one canned endpoint the built-in mock server serves: a request

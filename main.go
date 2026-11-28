@@ -156,6 +156,7 @@ type model struct {
 	runIndex   int
 	runKey     *outgoing
 	runResults []runResult
+	runFolded  bool // a finished run collapses to its summary line
 
 	// 数据驱动运行: the CSV the user picked, and the confirm dialog's state
 	dataRunOpen    bool
@@ -194,6 +195,11 @@ type model struct {
 	connWS     *wsConn
 	connWSMu   sync.Mutex
 	connCancel context.CancelFunc
+
+	// 批量关闭标签: one confirmation covers a batch with dirty members
+	batchCloseOpen bool
+	batchCloseText string
+	batchCloseIDs  []int
 
 	// repaint trigger
 	inv *app.Invalidator
@@ -291,6 +297,7 @@ type tabState struct {
 	jsonRows []*jsonNode
 	jsonTree ui.TreeState
 	respView string // "树" | "文本" | "对比"
+	textWrap bool   // the 文本 view folds long lines instead of scrolling sideways
 
 	// the 对比 view's cached alignment of this response against the chosen one
 	diffBase    int        // the response it compares against
@@ -453,6 +460,18 @@ func (m *model) applyStore(data storeData) {
 	m.groups = data.Groups // empty folders live only here: they have no members to derive them from
 	m.mockRules = data.MockRules
 	m.mockPort = data.MockPort
+	// the layout the last session ended on: the sidebar's page and both
+	// splitter positions (values outside the panes' minimums are ignored)
+	switch data.Sidebar {
+	case "收藏", "历史", "环境", "Mock", "连接":
+		m.sidebar = data.Sidebar
+	}
+	if data.SplitSide >= 180 {
+		m.splitSide.Pos = float32(data.SplitSide)
+	}
+	if data.SplitMain >= 180 {
+		m.split.Pos = float32(data.SplitMain)
+	}
 	m.collapsed = map[string]bool{}
 	m.collQuery, m.collQuerySeen = "", ""
 	m.rebuildCollRows()
@@ -525,6 +544,15 @@ func (m *model) closeTab(i int) {
 	}
 }
 
+// cycleTab moves the focus one tab over, wrapping at both ends.
+func (m *model) cycleTab(delta int) {
+	n := len(m.tabs)
+	if n < 2 {
+		return
+	}
+	m.tabIdx = ((m.tabIdx+delta)%n + n) % n
+}
+
 // closeTabByID closes the tab with the given id, whichever index it sits at
 // now: the strip's rows are keyed by id, not index.
 func (m *model) closeTabByID(id int) {
@@ -534,6 +562,60 @@ func (m *model) closeTabByID(id int) {
 			return
 		}
 	}
+}
+
+// closeTabs closes several tabs at once; when any of them carries unsaved
+// changes, one confirmation covers the whole batch (the per-tab dialog would
+// be a chain of interruptions).
+func (m *model) closeTabs(idxs []int) {
+	var ids []int
+	dirty := 0
+	for _, i := range idxs {
+		if i < 0 || i >= len(m.tabs) {
+			continue
+		}
+		ids = append(ids, m.tabs[i].id)
+		if m.tabDirty(m.tabs[i]) {
+			dirty++
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	if dirty == 0 {
+		m.closeTabsByID(ids)
+		return
+	}
+	m.batchCloseIDs = ids
+	m.batchCloseText = fmt.Sprintf("将要关闭 %d 个标签，其中 %d 个有未保存的修改，关闭后这些修改不会保留。", len(ids), dirty)
+	m.batchCloseOpen = true
+}
+
+// closeTabsByID closes the given tabs by id; closing the last one leaves a
+// fresh blank, the same rule a single close follows.
+func (m *model) closeTabsByID(ids []int) {
+	for _, id := range ids {
+		m.closeTabByID(id)
+	}
+}
+
+// batchCloseDialog confirms a multi-tab close whose targets include dirty
+// tabs.
+func (m *model) batchCloseDialog(c ui.C) {
+	ui.Modal(c, &m.batchCloseOpen, "关闭标签", func() {
+		ui.Text(c, m.batchCloseText).FontSize(13)
+	}, func() {
+		ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
+			if ui.Button(c, "取消").Outline().Clicked() {
+				m.batchCloseOpen = false
+			}
+			if ui.Button(c, "直接关闭").Destructive().Clicked() {
+				ids := m.batchCloseIDs
+				m.batchCloseOpen = false
+				c.After(func() { m.closeTabsByID(ids) })
+			}
+		})
+	})
 }
 
 // requestCloseTabByID stands between a close gesture and the actual close: a
@@ -704,7 +786,7 @@ func formRowsEqual(a, b []formField) bool {
 	return true
 }
 
-func config() app.Config {
+func config(m *model) app.Config {
 	cfg := app.Config{
 		Title:          "ApiTool — API 调试工具",
 		Width:          1120,
@@ -713,6 +795,7 @@ func config() app.Config {
 		MinHeight:      500,
 		WindowMode:     app.WindowCustomTitlebar,
 		TitlebarHeight: 30,
+		OnFileDrop:     m.onFileDrop,
 	}
 	if img, err := png.Decode(bytes.NewReader(iconPNG)); err == nil {
 		if n, ok := img.(*image.NRGBA); ok && n.Bounds().Dx() == n.Bounds().Dy() {
@@ -729,7 +812,7 @@ func main() {
 	}
 	m := newModel()
 	page := ui.NewPage(ui.PageConfig{View: m.page, Theme: &m.theme})
-	cfg := page.Config(config())
+	cfg := page.Config(config(m))
 	m.inv = cfg.Invalidator
 	cleanupOldUpdate()
 	var canvas gfx.Canvas
@@ -820,6 +903,12 @@ func (m *model) page(c ui.C) {
 	if ui.Shortcut(c, ui.Primary, "w") {
 		c.After(func() { m.requestCloseTab(m.tabIdx) })
 	}
+	if ui.Shortcut(c, ui.Primary, "tab") {
+		c.After(func() { m.cycleTab(1) })
+	}
+	if ui.Shortcut(c, ui.Primary|gfx.ModifierShift, "tab") {
+		c.After(func() { m.cycleTab(-1) })
+	}
 	if ui.Shortcut(c, ui.Primary, "n") {
 		m.newRequest()
 	}
@@ -897,6 +986,7 @@ func (m *model) page(c ui.C) {
 	m.reqSettingsDialog(c)
 	m.dataRunDialog(c)
 	m.mockDialog(c)
+	m.batchCloseDialog(c)
 }
 
 // mockDialog edits one rule's status and body; the method and path edit
@@ -960,6 +1050,9 @@ func (m *model) dataRunDialog(c ui.C) {
 		})
 	}, func() {
 		ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
+			if ui.Button(c, "换文件…").Outline().Tooltip("重新选择一个 CSV").Clicked() {
+				c.After(func() { m.pickDataRunFile() })
+			}
 			if ui.Button(c, "取消").Outline().Clicked() {
 				m.dataRunOpen = false
 			}
@@ -2377,6 +2470,11 @@ func (m *model) importCollectionsJSON(data []byte) (int, int, error) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return 0, 0, err
 	}
+	// a foreign JSON (a Postman export, anything) unmarshals vacuously into
+	// the export shape: require our own markers before accepting it
+	if doc.Version == 0 && doc.App == "" && len(doc.Collections) == 0 && len(doc.Groups) == 0 {
+		return 0, 0, errors.New("不是有效的集合备份")
+	}
 	newGroups, newRequests := 0, 0
 	existing := map[string]bool{}
 	for _, g := range m.groupNames() {
@@ -2404,6 +2502,55 @@ func (m *model) importCollectionsJSON(data []byte) (int, int, error) {
 }
 
 // importCollectionsDialog offers the file picker for a collection backup.
+// onFileDrop routes files dragged onto the window: collection and Postman JSON
+// imports itself, a CSV preloads the data-driven run, anything else gets a
+// hint. The driver dispatches drop events on the window thread. The result
+// carries Repaint — without it the painter skips the frame and the toast the
+// drop scheduled never renders.
+func (m *model) onFileDrop(ev gfx.FileDropEvent) gfx.EventResult {
+	if ev.Phase != gfx.FileDropDrop {
+		return gfx.EventResult{}
+	}
+	for _, path := range ev.Paths {
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".json":
+			data, err := os.ReadFile(path)
+			if err != nil {
+				m.toaster.Show("读取失败", err.Error(), ui.ToastError)
+				continue
+			}
+			// whichever shape parses first wins: Postman's collection and
+			// environment exports are recognized by their shape, our backup
+			// requires its own markers
+			if _, perr := parsePostmanFile(data, filepath.Base(path)); perr == nil {
+				m.importPostmanFiles([]string{path})
+				continue
+			}
+			if _, _, jerr := m.importCollectionsJSON(data); jerr == nil {
+				m.importCollectionsFromFile(path)
+				continue
+			}
+			m.toaster.Show("无法导入", filepath.Base(path)+" 不是集合备份或 Postman 导出", ui.ToastError)
+		case ".csv":
+			data, err := os.ReadFile(path)
+			if err != nil {
+				m.toaster.Show("读取失败", err.Error(), ui.ToastError)
+				continue
+			}
+			cols, rows, err := parseCSV(data)
+			if err != nil || len(rows) == 0 {
+				m.toaster.Show("CSV 解析失败", "除表头外没有数据行", ui.ToastError)
+				continue
+			}
+			m.dataRunFile, m.dataRunCols, m.dataRunRows = filepath.Base(path), cols, rows
+			m.toaster.Show("CSV 已就绪", fmt.Sprintf("%s：%d 行 × %d 列，右键接口选「数据驱动运行…」即可使用", m.dataRunFile, len(rows), len(cols)), ui.ToastSuccess)
+		default:
+			m.toaster.Show("暂不支持", filepath.Base(path)+"：拖入 .json（集合/Postman）或 .csv（数据驱动）", ui.ToastInfo)
+		}
+	}
+	return gfx.EventResult{Handled: true, Repaint: true}
+}
+
 func (m *model) importCollectionsDialog() {
 	files, err := app.OpenFiles(app.OpenFileOptions{
 		Title:   "导入集合",
@@ -2999,6 +3146,39 @@ func (m *model) tabStrip(c ui.C, theme *ui.Theme) {
 					if chip.Clicked() {
 						c.After(func() { m.focusTabID(id) })
 					}
+					idx := i
+					ui.ContextMenu(c, chip, func(menu *ui.MenuItems) {
+						if menu.Item("关闭其他").Clicked() {
+							c.After(func() {
+								var idxs []int
+								for j := range m.tabs {
+									if j != idx {
+										idxs = append(idxs, j)
+									}
+								}
+								m.closeTabs(idxs)
+							})
+						}
+						if menu.Item("关闭右侧").Disabled(idx >= len(m.tabs)-1).Clicked() {
+							c.After(func() {
+								var idxs []int
+								for j := idx + 1; j < len(m.tabs); j++ {
+									idxs = append(idxs, j)
+								}
+								m.closeTabs(idxs)
+							})
+						}
+						menu.Separator()
+						if menu.Item("全部关闭").Clicked() {
+							c.After(func() {
+								var idxs []int
+								for j := range m.tabs {
+									idxs = append(idxs, j)
+								}
+								m.closeTabs(idxs)
+							})
+						}
+					})
 				}
 			})
 		})
@@ -3510,15 +3690,26 @@ func (m *model) responsePanel(c ui.C, theme *ui.Theme) {
 				ui.Tabs(c, &m.t().respTab, []string{"响应体", "响应头"}, nil).Line()
 				ui.Spacer(c)
 				if m.t().resp != nil {
-					m.statusBadge(c, theme)
-					statChip(c, theme, m.t().resp.StatusText)
-					statChip(c, theme, m.t().respMeta)
-					if ui.Button(c, "复制响应体").Small().Ghost().Icon(icoCopy).Clicked() {
-						_ = app.SetClipboardText(m.t().resp.Body)
-						m.toaster.Show("已复制", "响应体已复制到剪贴板", ui.ToastSuccess)
-					}
-					if ui.Button(c, "保存到文件").Small().Ghost().Icon(icoDownload).Tooltip("保存响应体到文件").Clicked() {
-						m.c.After(func() { m.saveResponseToFile() })
+					if m.t().resp.Err != "" {
+						// a network-level failure: no status exists, so say so
+						// loudly and offer the retry where the chips would sit
+						ui.Row(c).PadX(8).Height(22).Radius(theme.Metrics.RadiusControl).Background(theme.Danger.WithAlpha(0.15)).Center().Children(func() {
+							ui.Text(c, "请求失败").Bold().Color(theme.Danger)
+						})
+						if ui.Button(c, "重试").Small().Clicked() {
+							c.After(func() { m.send() })
+						}
+					} else {
+						m.statusBadge(c, theme)
+						statChip(c, theme, m.t().resp.StatusText)
+						statChip(c, theme, m.t().respMeta)
+						if ui.Button(c, "复制响应体").Small().Ghost().Icon(icoCopy).Clicked() {
+							_ = app.SetClipboardText(m.t().resp.Body)
+							m.toaster.Show("已复制", "响应体已复制到剪贴板", ui.ToastSuccess)
+						}
+						if ui.Button(c, "保存到文件").Small().Ghost().Icon(icoDownload).Tooltip("保存响应体到文件").Clicked() {
+							m.c.After(func() { m.saveResponseToFile() })
+						}
 					}
 				} else if m.t().sending {
 					ui.Spinner(c)
@@ -3640,21 +3831,40 @@ func runStatsOf(rs []runResult) runStats {
 
 func (m *model) runResultsPanel(c ui.C, theme *ui.Theme) {
 	st := runStatsOf(m.runResults)
-	// the rows live in a clipped column, never in a Grow'd Scroll: inside a
-	// content-sized parent a Grow'd child shares no free room and collapses
-	// to zero height, which hid every row but the title
-	ui.Column(c).Gap(4).MaxHeight(176).Clip().Children(func() {
+	verdict, vColor := "", theme.MutedForeground
+	switch {
+	case m.running:
+		verdict = "运行中…"
+	case st.fail == 0:
+		verdict = fmt.Sprintf("全部通过 · %d 步 · 总耗时 %s", st.pass, st.total.Round(time.Millisecond))
+		vColor = theme.Success
+	default:
+		verdict = fmt.Sprintf("通过 %d · 失败 %d · 断言失败 %d · 总耗时 %s", st.pass, st.fail, st.assertFailed, st.total.Round(time.Millisecond))
+		vColor = theme.Danger
+	}
+	ui.Column(c).Gap(4).Children(func() {
 		ui.Row(c).Gap(10).Items(ui.Center).Children(func() {
 			ui.Text(c, fmt.Sprintf("集合运行 %d/%d", len(m.runResults), len(m.runQueue))).Muted().FontSize(12)
 			if m.running {
-				ui.Text(c, "运行中…").Muted().FontSize(12)
+				ui.Text(c, verdict).FontSize(12).Color(vColor)
+				ui.Spacer(c).Grow(1)
 			} else {
-				if st.fail == 0 {
-					ui.Text(c, fmt.Sprintf("全部通过 · %d 步 · 总耗时 %s", st.pass, st.total.Round(time.Millisecond))).
-						FontSize(12).Color(theme.Success)
-				} else {
-					ui.Text(c, fmt.Sprintf("通过 %d · 失败 %d · 断言失败 %d · 总耗时 %s", st.pass, st.fail, st.assertFailed, st.total.Round(time.Millisecond))).
-						FontSize(12).Color(theme.Danger)
+				// done: the summary folds the step rows away — a click opens
+				// them again, so the response area keeps its height
+				chevron := "▸"
+				if !m.runFolded {
+					chevron = "▾"
+				}
+				box := ui.Row(c).PadX(6).PadY(2).Gap(6).Items(ui.Center).
+					Hit(ui.ID(c), "运行结果摘要").
+					Radius(theme.Metrics.RadiusControl).
+					Hover(ui.Look{}.Background(theme.Hover)).
+					Children(func() {
+						ui.Text(c, chevron).FontSize(10).Color(theme.MutedForeground)
+						ui.Text(c, verdict).FontSize(12).Color(vColor)
+					})
+				if box.Clicked() {
+					c.After(func() { m.runFolded = !m.runFolded })
 				}
 				ui.Spacer(c).Grow(1)
 				if ui.Button(c, "复制报告").Small().Ghost().Icon(icoCopy).Tooltip("Markdown 报告，可直接贴进工单或群聊").Clicked() {
@@ -3662,18 +3872,25 @@ func (m *model) runResultsPanel(c ui.C, theme *ui.Theme) {
 				}
 			}
 		})
-		for _, r := range m.runResults {
-			color := theme.Success
-			if !r.ok || r.assertFailed > 0 {
-				color = theme.Danger
-			}
-			display := r.name
-			if r.row >= 0 {
-				display += " · 第" + strconv.Itoa(r.row+1) + "行"
-			}
-			ui.Row(c).Gap(8).Items(ui.Center).PadY(3).Children(func() {
-				ui.Text(c, display).Grow(1).Ellipsis()
-				ui.Text(c, runStatusText(r)).Mono().FontSize(12).Color(color)
+		if m.running || !m.runFolded {
+			// the rows live in a clipped column, never in a Grow'd Scroll:
+			// inside a content-sized parent a Grow'd child shares no free room
+			// and collapses to zero height, which hid every row but the title
+			ui.Column(c).Gap(4).MaxHeight(160).Clip().Children(func() {
+				for _, r := range m.runResults {
+					color := theme.Success
+					if !r.ok || r.assertFailed > 0 {
+						color = theme.Danger
+					}
+					display := r.name
+					if r.row >= 0 {
+						display += " · 第" + strconv.Itoa(r.row+1) + "行"
+					}
+					ui.Row(c).Gap(8).Items(ui.Center).PadY(3).Children(func() {
+						ui.Text(c, display).Grow(1).Ellipsis()
+						ui.Text(c, runStatusText(r)).Mono().FontSize(12).Color(color)
+					})
+				}
 			})
 		}
 	})
@@ -3837,6 +4054,9 @@ func (m *model) respBodyPanel(c ui.C, theme *ui.Theme) {
 			}
 		} else {
 			ui.Row(c).Justify(ui.End).Items(ui.Center).Children(func() {
+				if m.t().respView == "文本" {
+					ui.Checkbox(c, &m.t().textWrap, "换行").Tooltip("长行折行显示，不再横向滚动")
+				}
 				ui.Choice(c, &m.t().respView, respViews, nil)
 			})
 		}
@@ -3857,6 +4077,14 @@ func (m *model) respBodyPanel(c ui.C, theme *ui.Theme) {
 			m.respDiffView(c, theme)
 			return
 		}
+	}
+	if m.t().textWrap {
+		ui.Scroll(c).Grow(1).Children(func() {
+			for _, line := range m.t().respLines {
+				ui.Wrap(c, line).Mono().FontSize(13)
+			}
+		})
+		return
 	}
 	ui.Scroll(c).Grow(1).Sideways().Children(func() {
 		for _, line := range m.t().respLines {
@@ -4194,13 +4422,21 @@ func (m *model) applyResult(i int, r httpResult, err error) {
 	t.resp = &t.respHistory[t.respHistIdx].res
 	t.assertResults = t.respHistory[t.respHistIdx].asserts
 
-	if len(r.Body) <= maxTreeBytes {
-		t.jsonRoot = parseJSONTree(r.Body)
-	} else {
+	if r.Err != "" {
+		// a transport failure has no body: keep the error text the view shows
 		t.jsonRoot = nil
+		t.rebuildJSONRows()
+		t.respLines = []string{r.Err}
+		t.respMeta = ""
+	} else {
+		if len(r.Body) <= maxTreeBytes {
+			t.jsonRoot = parseJSONTree(r.Body)
+		} else {
+			t.jsonRoot = nil
+		}
+		t.rebuildJSONRows()
+		t.respLines = cappedLines(r.Body, maxTextLines)
 	}
-	t.rebuildJSONRows()
-	t.respLines = cappedLines(r.Body, maxTextLines)
 	t.assertResults = runAssertions(t.assertions, m.activeEnvs(), &r)
 }
 
@@ -4214,6 +4450,14 @@ func (t *tabState) showRespHistory(idx int) {
 	run := t.respHistory[idx]
 	t.resp = &run.res
 	t.assertResults = run.asserts
+	if run.res.Err != "" {
+		// a transport failure has no body: the error text IS the response
+		t.jsonRoot = nil
+		t.rebuildJSONRows()
+		t.respLines = []string{run.res.Err}
+		t.respMeta = ""
+		return
+	}
 	if len(run.res.Body) <= maxTreeBytes {
 		t.jsonRoot = parseJSONTree(run.res.Body)
 	} else {
@@ -4253,37 +4497,51 @@ func (m *model) startRun(indices []int) {
 	m.startDataRun(indices, "", nil, nil)
 }
 
-// openDataRun picks a CSV file and, once it parses, opens the confirm dialog
-// that says what a row means before the run starts.
+// openDataRun shows the confirm dialog, reusing a CSV preloaded by a drop
+// when there is one; otherwise it offers the picker first.
 func (m *model) openDataRun(indices []int) {
-	files, err := app.OpenFiles(app.OpenFileOptions{Title: "选择 CSV 数据文件"})
+	if m.dataRunRows == nil {
+		if !m.pickDataRunFile() {
+			return
+		}
+	}
+	m.dataRunIndices = indices
+	m.dataRunOpen = true
+}
+
+// pickDataRunFile offers the picker and parses the chosen CSV into the
+// dialog's state; ok=false when the user canceled or the file was unusable.
+func (m *model) pickDataRunFile() bool {
+	files, err := app.OpenFiles(app.OpenFileOptions{
+		Title:   "选择 CSV 数据文件",
+		Filters: []app.FileFilter{{Name: "CSV", Pattern: "*.csv"}},
+	})
 	if err != nil {
 		if !errors.Is(err, app.ErrCanceled) {
 			m.toaster.Show("打开失败", err.Error(), ui.ToastError)
 		}
-		return
+		return false
 	}
 	if len(files) == 0 {
-		return
+		return false
 	}
 	b, err := os.ReadFile(files[0])
 	if err != nil {
 		m.toaster.Show("读取失败", err.Error(), ui.ToastError)
-		return
+		return false
 	}
 	cols, rows, err := parseCSV(b)
 	if err != nil {
 		m.toaster.Show("解析失败", err.Error(), ui.ToastError)
-		return
+		return false
 	}
 	if len(rows) == 0 {
 		m.toaster.Show("没有数据", "CSV 除表头外没有数据行", ui.ToastError)
-		return
+		return false
 	}
-	m.dataRunIndices = indices
 	m.dataRunFile = filepath.Base(files[0])
 	m.dataRunCols, m.dataRunRows = cols, rows
-	m.dataRunOpen = true
+	return true
 }
 
 // parseCSV reads a UTF-8 (BOM tolerated) CSV file: the first row names the
@@ -4346,6 +4604,7 @@ func (m *model) startDataRun(indices []int, file string, cols []string, rows [][
 	m.runIndex = 0
 	m.runResults = nil
 	m.running = true
+	m.runFolded = false // a fresh run shows its step rows live
 	m.dataRunFile, m.dataRunCols, m.dataRunRows = file, cols, rows
 	m.setNextRun()
 	m.invalidate()
@@ -4426,6 +4685,9 @@ func (m *model) advanceRun(r httpResult, err error) {
 	})
 	m.runIndex++
 	m.setNextRun()
+	if !m.running {
+		m.runFolded = true // done: fold to the summary until asked to open
+	}
 	m.invalidate()
 }
 
@@ -4548,6 +4810,9 @@ func (m *model) persist() {
 		TimeoutSec:  m.timeoutSec,
 		MockRules:   m.mockRules,
 		MockPort:    m.mockPort,
+		Sidebar:     m.sidebar,
+		SplitSide:   int(m.splitSide.Pos),
+		SplitMain:   int(m.split.Pos),
 	})
 }
 
