@@ -182,6 +182,19 @@ type model struct {
 	mockStatusDraft string
 	mockDraft       string
 
+	// 连接调试 (WebSocket / SSE): the receive goroutine feeds connEvents, the
+	// page drains it each paint, so connLog needs no lock. connWS is the one
+	// field both sides touch, guarded by connWSMu.
+	connType   string
+	connURL    string
+	connDraft  string
+	connOn     bool
+	connLog    []connEvent
+	connEvents chan connEvent
+	connWS     *wsConn
+	connWSMu   sync.Mutex
+	connCancel context.CancelFunc
+
 	// repaint trigger
 	inv *app.Invalidator
 
@@ -390,6 +403,7 @@ func newModel() *model {
 	data := loadStore()
 	m := &model{
 		sidebar:   "收藏",
+		connType:  "WebSocket",
 		splitSide: ui.SplitterState{Pos: 240},
 		split:     ui.SplitterState{Pos: 320},
 	}
@@ -739,6 +753,7 @@ func (m *model) page(c ui.C) {
 	m.c = c
 	theme := c.Theme()
 	m.publishMockRules()
+	m.drainConnEvents()
 	// Every tab's send effect is declared each paint, whether or not its tab
 	// is on screen: stopping would cancel the request in flight. A result is
 	// applied to the tab that sent it, so it waits there for its reader.
@@ -1423,7 +1438,7 @@ func (m *model) confirmDialog(c ui.C) {
 
 func (m *model) sidebarArea(c ui.C, theme *ui.Theme) {
 	ui.Column(c).Fill().Children(func() {
-		ui.Tabs(c, &m.sidebar, []string{"收藏", "历史", "环境", "Mock"}, nil)
+		ui.Tabs(c, &m.sidebar, []string{"收藏", "历史", "环境", "Mock", "连接"}, nil)
 		switch m.sidebar {
 		case "收藏":
 			m.collectionList(c, theme)
@@ -1433,6 +1448,8 @@ func (m *model) sidebarArea(c ui.C, theme *ui.Theme) {
 			m.envPanel(c, theme)
 		case "Mock":
 			m.mockPanel(c, theme)
+		case "连接":
+			m.connPanel(c, theme)
 		}
 	})
 }
@@ -2652,6 +2669,73 @@ func mockStatusText(s string) string {
 		return "200"
 	}
 	return s
+}
+
+// connPanel drives a WebSocket or SSE session: connect, watch the message log
+// as it arrives, send text, stop.
+func (m *model) connPanel(c ui.C, theme *ui.Theme) {
+	ui.Column(c).Grow(1).Gap(8).PadX(10).Children(func() {
+		ui.Choice(c, &m.connType, connTypes, nil)
+		// no Grow here: in a Column it would grow the field's height, not its
+		// width — the width comes from the cross-axis stretch
+		ui.TextField(c, &m.connURL, "地址", "ws://127.0.0.1:9000/ws")
+		ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+			if !m.connOn {
+				if ui.Button(c, "连接").Clicked() {
+					m.connConnect()
+				}
+				ui.Spacer(c).Grow(1)
+			} else {
+				if ui.Button(c, "断开").Clicked() {
+					m.connClose()
+				}
+				ui.Text(c, "已连接").FontSize(12).Color(theme.Success)
+				ui.Spacer(c).Grow(1)
+			}
+		})
+		if m.connOn && m.connType == "WebSocket" {
+			// 发送消息, not 发送: the request editor's primary button shares the
+			// shorter label and wins the later-painted match
+			ui.Row(c).Gap(6).Items(ui.Center).Children(func() {
+				sent := ui.TextField(c, &m.connDraft, "消息", "输入要发送的文本").Grow(1).Submitted()
+				if ui.Button(c, "发送消息").Small().Clicked() {
+					sent = true
+				}
+				if sent {
+					m.connSend()
+				}
+			})
+		}
+		ui.Column(c).Grow(1).Clip().Border(1, theme.Border).Radius(theme.Metrics.RadiusSurface).Background(theme.Card).Children(func() {
+			ui.Row(c).PadX(10).PadY(7).Gap(4).Background(theme.Muted).Children(func() {
+				ui.Text(c, fmt.Sprintf("消息记录 %d", len(m.connLog))).Muted().FontSize(12).Grow(1)
+				if ui.Button(c, "清空记录").Small().Ghost().Icon(icoTrash).IconOnly().Tooltip("清空记录").Clicked() {
+					m.connLog = nil
+				}
+			})
+			if len(m.connLog) == 0 {
+				ui.Row(c).Pad(14).Center().Children(func() {
+					ui.Text(c, "连接后，收发的每条消息都会记录在这里。").Muted().FontSize(12)
+				})
+			}
+			ui.Scroll(c).Grow(1).Follow(true).Children(func() {
+				for _, e := range m.connLog {
+					color := theme.Foreground
+					switch e.Dir {
+					case "发":
+						color = theme.Success
+					case "系":
+						color = theme.MutedForeground
+					}
+					ui.Row(c).Gap(8).Items(ui.Center).PadY(2).Children(func() {
+						ui.Text(c, e.At).Mono().FontSize(11).Muted()
+						ui.Text(c, e.Dir).Mono().FontSize(11).Color(color).Width(24)
+						ui.Text(c, e.Text).Mono().FontSize(12).Grow(1).Color(color)
+					})
+				}
+			})
+		})
+	})
 }
 
 func (m *model) addMockRule() {
