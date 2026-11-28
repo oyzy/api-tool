@@ -25,7 +25,7 @@ import (
 
 const (
 	appName    = "ApiTool"
-	appVersion = "0.1.18"
+	appVersion = "0.1.19"
 	repoURL    = "https://github.com/oyzy/api-tool"
 	repoSlug   = "oyzy/api-tool"
 )
