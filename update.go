@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -131,8 +133,32 @@ func updateHTTPClient() *http.Client {
 }
 
 // fetchUpdate asks GitHub for the latest release and compares it with
-// appVersion. It runs off the paint, in an effect.
+// appVersion. It runs off the paint, in an effect. The API's unauthenticated
+// quota is per exit IP and runs out (a shared proxy exit burns it fast), so a
+// failed API check falls back to the releases.atom feed — github.com serves
+// that without the quota, and it still says whether a newer version exists.
 func fetchUpdate(ctx context.Context) (updateInfo, error) {
+	info, apiErr := fetchUpdateAPI(ctx)
+	if apiErr == nil {
+		return info, nil
+	}
+	atom, atomErr := fetchUpdateAtom(ctx)
+	if atomErr != nil {
+		return info, apiErr // both paths failed: report the API's error
+	}
+	if !atom.available {
+		return updateInfo{upToDate: true}, nil
+	}
+	// the atom feed carries no asset list: retry the API once for it. Without
+	// the list the update still shows — 打开发布页 instead of 立即更新.
+	if retry, err := fetchUpdateAPI(ctx); err == nil && retry.available {
+		return retry, nil
+	}
+	return atom, nil
+}
+
+// fetchUpdateAPI is the JSON API check: the full release with assets and notes.
+func fetchUpdateAPI(ctx context.Context) (updateInfo, error) {
 	info := updateInfo{}
 	client := updateHTTPClient()
 	body, err := httpGet(ctx, client, updateAPIBase+"/repos/"+repoSlug+"/releases/latest")
@@ -180,6 +206,74 @@ func fetchUpdate(ctx context.Context) (updateInfo, error) {
 	info.available = semverLess(appVersion, rel.TagName)
 	info.upToDate = !info.available
 	return info, nil
+}
+
+// fetchUpdateAtom reads the repo's releases.atom feed — github.com's own host,
+// outside the API's rate limit — and returns the newest release's tag. The
+// feed carries no asset list, so the info has the version and the release
+// page only.
+func fetchUpdateAtom(ctx context.Context) (updateInfo, error) {
+	feedURL := atomURL()
+	body, err := httpGet(ctx, updateHTTPClient(), feedURL)
+	if err != nil && runtime.GOOS == "windows" {
+		if proxy := systemProxy(); proxy != "" {
+			if u, perr := url.Parse(proxy); perr == nil {
+				viaSystem := &http.Client{
+					Timeout:   15 * time.Second,
+					Transport: &http.Transport{Proxy: http.ProxyURL(u)},
+				}
+				body, err = httpGet(ctx, viaSystem, feedURL)
+			}
+		}
+	}
+	if err != nil {
+		return updateInfo{}, err
+	}
+	tag, err := newestAtomTag(body)
+	if err != nil {
+		return updateInfo{}, err
+	}
+	info := updateInfo{
+		version: tag,
+		url:     "https://github.com/" + repoSlug + "/releases/tag/" + tag,
+	}
+	info.available = semverLess(appVersion, tag)
+	info.upToDate = !info.available
+	return info, nil
+}
+
+// atomURL is the releases.atom feed: overridden alongside updateAPIBase when
+// a test (or a mirror) pins the base, github.com itself otherwise.
+func atomURL() string {
+	if updateAPIBase != "https://api.github.com" {
+		return updateAPIBase + "/repos/" + repoSlug + "/releases.atom"
+	}
+	return "https://github.com/" + repoSlug + "/releases.atom"
+}
+
+// newestAtomTag extracts the newest release's tag from the feed: the first
+// entry whose link points into /releases/tag/<tag>.
+func newestAtomTag(feed []byte) (string, error) {
+	var f struct {
+		Entries []struct {
+			Links []struct {
+				Href string `xml:"href,attr"`
+			} `xml:"link"`
+		} `xml:"entry"`
+	}
+	if err := xml.Unmarshal(feed, &f); err != nil {
+		return "", fmt.Errorf("无法解析版本列表: %w", err)
+	}
+	for _, e := range f.Entries {
+		for _, l := range e.Links {
+			if i := strings.Index(l.Href, "/releases/tag/"); i >= 0 {
+				if tag := strings.TrimSpace(l.Href[i+len("/releases/tag/"):]); tag != "" {
+					return tag, nil
+				}
+			}
+		}
+	}
+	return "", errors.New("版本列表为空")
 }
 
 // downloadUpdate fetches the release asset for this platform. The bytes stay

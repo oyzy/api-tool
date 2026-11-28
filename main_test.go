@@ -2824,6 +2824,98 @@ func TestSSEConn(t *testing.T) {
 	}
 }
 
+// TestFetchUpdateAtomFallback: when the API is rate-limited (403), the check
+// falls back to the releases.atom feed — a newer tag surfaces with the release
+// page, an older one stays up-to-date, and no phantom update is invented.
+func TestFetchUpdateAtomFallback(t *testing.T) {
+	feed := `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/" xml:lang="en-US">
+  <id>tag:github.com,2008:https://github.com/oyzy/api-tool/releases</id>
+  <link rel="self" type="application/atom+xml" href="https://github.com/oyzy/api-tool/releases.atom"/>
+  <title>Release notes from api-tool</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/1</id>
+    <updated>2026-11-28T12:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/oyzy/api-tool/releases/tag/v9.9.9"/>
+    <title type="text">v9.9.9：x</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/0</id>
+    <updated>2026-11-27T12:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/oyzy/api-tool/releases/tag/v0.1.17"/>
+    <title type="text">v0.1.17：y</title>
+  </entry>
+</feed>`
+
+	// the API is rate-limited; the atom feed carries a newer tag
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
+		case strings.HasSuffix(r.URL.Path, "/releases.atom"):
+			fmt.Fprint(w, feed)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	old := updateAPIBase
+	updateAPIBase = srv.URL
+	defer func() { updateAPIBase = old }()
+
+	info, err := fetchUpdate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.available || info.version != "v9.9.9" || info.assetURL != "" {
+		t.Fatalf("atom fallback info = %+v, want v9.9.9 without assets", info)
+	}
+	if info.url != "https://github.com/"+repoSlug+"/releases/tag/v9.9.9" {
+		t.Fatalf("atom url = %q", info.url)
+	}
+
+	// an atom feed whose newest tag is the running version: up to date, no
+	// phantom update
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
+	}))
+	defer srv2.Close()
+	updateAPIBase = srv2.URL
+	older := strings.Replace(feed, "v9.9.9", appVersion, 1)
+	srvAtom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/releases.atom") {
+			fmt.Fprint(w, older)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
+	}))
+	defer srvAtom.Close()
+	updateAPIBase = srvAtom.URL
+	info, err = fetchUpdate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.available || !info.upToDate {
+		t.Fatalf("older atom tag = %+v, want up to date", info)
+	}
+}
+
+// TestNewestAtomTag: the first /releases/tag/ link wins, garbage errors.
+func TestNewestAtomTag(t *testing.T) {
+	feed := []byte(`<feed><entry><link rel="alternate" href="https://github.com/oyzy/api-tool/releases/tag/v1.2.3"/><link href="https://github.com/oyzy/api-tool"/></entry></feed>`)
+	tag, err := newestAtomTag(feed)
+	if err != nil || tag != "v1.2.3" {
+		t.Fatalf("tag = %q err = %v", tag, err)
+	}
+	if _, err := newestAtomTag([]byte(`<feed><entry><link href="https://github.com"/></entry></feed>`)); err == nil {
+		t.Fatal("a feed without release tags must error")
+	}
+}
+
 func TestPostmanAuth(t *testing.T) {
 	collection := []byte(`{
 	  "info": {"name": "带鉴权"},
