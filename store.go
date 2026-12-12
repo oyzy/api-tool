@@ -112,21 +112,22 @@ func (t *tabState) restore(s savedTab) {
 
 // storeData is everything persisted to disk.
 type storeData struct {
-	Collections []savedRequest `json:"collections"`
-	History     []savedRequest `json:"history"`
-	Groups      []string       `json:"groups"` // folder names, in order; may hold empty folders
-	Envs        []kv           `json:"envs"`   // legacy single set
-	EnvSets     []envSet       `json:"envSets"`
-	ActiveEnv   string         `json:"activeEnv"`
-	Tabs        []savedTab     `json:"tabs"`       // the open request tabs
-	ActiveTab   int            `json:"activeTab"`  // which one was on screen
-	Theme       int            `json:"theme"`      // the theme preset's index
-	TimeoutSec  int            `json:"timeoutSec"` // request timeout in seconds; 0 = 30
-	MockRules   []mockRule     `json:"mockRules"`  // the built-in mock server's canned endpoints
-	MockPort    int            `json:"mockPort"`   // the mock server's port; 0 = 18888
-	Sidebar     string         `json:"sidebar"`    // the sidebar tab the last session ended on
-	SplitSide   int            `json:"splitSide"`  // the sidebar pane's width, in pixels
-	SplitMain   int            `json:"splitMain"`  // the editor/response split's position
+	Collections  []savedRequest `json:"collections"`
+	History      []savedRequest `json:"history"`
+	Groups       []string       `json:"groups"` // folder names, in order; may hold empty folders
+	Envs         []kv           `json:"envs"`   // legacy single set
+	EnvSets      []envSet       `json:"envSets"`
+	ActiveEnv    string         `json:"activeEnv"`
+	Tabs         []savedTab     `json:"tabs"`         // the open request tabs
+	ActiveTab    int            `json:"activeTab"`    // which one was on screen
+	Theme        int            `json:"theme"`        // the theme preset's index
+	TimeoutSec   int            `json:"timeoutSec"`   // request timeout in seconds; 0 = 30
+	MockRules    []mockRule     `json:"mockRules"`    // the built-in mock server's canned endpoints
+	MockPort     int            `json:"mockPort"`     // the mock server's port; 0 = 18888
+	Sidebar      string         `json:"sidebar"`      // the sidebar tab the last session ended on
+	SplitSide    int            `json:"splitSide"`    // the sidebar pane's width, in pixels
+	SplitMain    int            `json:"splitMain"`    // the editor/response split's position
+	FollowSystem bool           `json:"followSystem"` // the theme follows the system light/dark
 }
 
 // mockRule is one canned endpoint the built-in mock server serves: a request

@@ -1229,18 +1229,26 @@ func TestCollectionsExportImportRoundTrip(t *testing.T) {
 
 	// a fresh model imports the document: folders merge, requests append
 	m2 := newModel()
-	ng, nr, err := m2.importCollectionsJSON(doc)
+	ng, added, _, err := m2.importCollectionsJSON(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ng != 2 || nr != 3 {
-		t.Fatalf("newGroups = %d newRequests = %d", ng, nr)
+	if ng != 2 || added != 3 {
+		t.Fatalf("newGroups = %d added = %d", ng, added)
 	}
 	if len(m2.groups) != 2 || m2.groups[0] != "G1" || m2.groups[1] != "G1/子" {
 		t.Fatalf("groups = %v", m2.groups)
 	}
 	if len(m2.collections) != 3 {
 		t.Fatalf("collections = %+v", m2.collections)
+	}
+	// the same document again: nothing new, everything updates in place
+	_, added2, updated2, err := m2.importCollectionsJSON(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added2 != 0 || updated2 != 3 || len(m2.collections) != 3 {
+		t.Fatalf("re-import: added = %d updated = %d collections = %d, want 0/3/3", added2, updated2, len(m2.collections))
 	}
 	var x savedRequest
 	for _, s := range m2.collections {

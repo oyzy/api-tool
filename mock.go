@@ -35,12 +35,14 @@ func (m *model) mockServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.mockMu.Lock()
 	rules := m.mockServeRules
 	m.mockMu.Unlock()
+	status, matched := http.StatusNotFound, false
 	for i := range rules {
 		ru := &rules[i]
 		if !ru.Enabled || ru.Method != "" && ru.Method != r.Method || ru.Path != r.URL.Path {
 			continue
 		}
-		status := 200
+		matched = true
+		status = 200
 		if s, err := strconv.Atoi(strings.TrimSpace(ru.Status)); err == nil && s > 0 {
 			status = s
 		}
@@ -49,11 +51,35 @@ func (m *model) mockServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(ru.Body))
+		break
+	}
+	if !matched {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":"no mock for ` + r.Method + " " + r.URL.Path + `"}`))
+	}
+	m.emitMockHit(r.Method, r.URL.Path, status, matched)
+}
+
+// mockHit is one request the mock server answered, for the panel's hit log.
+type mockHit struct {
+	At      string
+	Method  string
+	Path    string
+	Status  int
+	Matched bool
+}
+
+// emitMockHit feeds the panel's hit log from the server goroutine; the page
+// drains it each paint, so the log itself needs no lock.
+func (m *model) emitMockHit(method, path string, status int, matched bool) {
+	if m.mockHits == nil {
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusNotFound)
-	_, _ = w.Write([]byte(`{"error":"no mock for ` + r.Method + " " + r.URL.Path + `"}`))
+	select {
+	case m.mockHits <- mockHit{At: time.Now().Format("15:04:05"), Method: method, Path: path, Status: status, Matched: matched}:
+	default: // the log is bounded; drop beyond it
+	}
 }
 
 // publishMockRules hands the server goroutine a fresh snapshot whenever a
@@ -128,6 +154,7 @@ func (m *model) startMockServer() {
 	m.mockSrv = srv
 	m.mockStartErr = ""
 	m.mockOn = true
+	m.mockHits = make(chan mockHit, 256)
 	m.mockMu.Unlock()
 	m.persist()
 	go func() {

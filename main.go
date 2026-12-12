@@ -72,9 +72,10 @@ type model struct {
 	split     ui.SplitterState
 
 	// chrome
-	toaster  ui.Toaster
-	theme    ui.Theme
-	themeIdx int // the entry of themePresets on screen
+	toaster      ui.Toaster
+	theme        ui.Theme
+	themeIdx     int  // the entry of themePresets on screen
+	followSystem bool // the theme follows the system's light/dark look
 
 	themeMenuOpen bool
 
@@ -200,6 +201,13 @@ type model struct {
 	batchCloseOpen bool
 	batchCloseText string
 	batchCloseIDs  []int
+
+	// 标签拖拽重排: the chips are the drag's sources and targets
+	tabDrag ui.DragState
+
+	// Mock 命中记录: the server goroutine feeds the channel, the page drains it
+	mockHits    chan mockHit
+	mockHitsLog []mockHit
 
 	// repaint trigger
 	inv *app.Invalidator
@@ -440,7 +448,8 @@ func newModel() *model {
 // it once; 更改数据目录 calls it again after switching files.
 func (m *model) applyStore(data storeData) {
 	m.themeIdx = min(max(data.Theme, 0), len(themePresets)-1)
-	m.theme = themePresets[m.themeIdx].build()
+	m.followSystem = data.FollowSystem
+	m.theme = m.buildTheme()
 	m.collections = data.Collections
 	m.history = data.History
 	m.timeoutSec = max(data.TimeoutSec, 0)
@@ -472,6 +481,7 @@ func (m *model) applyStore(data storeData) {
 	if data.SplitMain >= 180 {
 		m.split.Pos = float32(data.SplitMain)
 	}
+	m.followSystem = data.FollowSystem
 	m.collapsed = map[string]bool{}
 	m.collQuery, m.collQuerySeen = "", ""
 	m.rebuildCollRows()
@@ -542,6 +552,47 @@ func (m *model) closeTab(i int) {
 	if m.tabIdx >= len(m.tabs) {
 		m.tabIdx = len(m.tabs) - 1
 	}
+}
+
+// drainMockHits moves the mock server's hits into the visible log; the page
+// runs it every paint. Only the window thread appends to mockHitsLog.
+func (m *model) drainMockHits() {
+	for {
+		select {
+		case h, ok := <-m.mockHits:
+			if !ok {
+				return
+			}
+			m.mockHitsLog = append(m.mockHitsLog, h)
+			if len(m.mockHitsLog) > 50 {
+				m.mockHitsLog = m.mockHitsLog[len(m.mockHitsLog)-50:]
+			}
+		default:
+			return
+		}
+	}
+}
+
+// reorderTab moves a dragged tab to where it dropped; the strip keeps the
+// focused tab focused no matter how the others shift.
+func (m *model) reorderTab(from, to int) {
+	if from < 0 || to < 0 || from >= len(m.tabs) || to >= len(m.tabs) || from == to {
+		return
+	}
+	active := m.tabs[m.tabIdx].id
+	t := m.tabs[from]
+	m.tabs = append(m.tabs[:from], m.tabs[from+1:]...)
+	if from < to {
+		to--
+	}
+	m.tabs = append(m.tabs[:to], append([]*tabState{t}, m.tabs[to:]...)...)
+	for i := range m.tabs {
+		if m.tabs[i].id == active {
+			m.tabIdx = i
+			break
+		}
+	}
+	m.invalidate()
 }
 
 // cycleTab moves the focus one tab over, wrapping at both ends.
@@ -814,6 +865,16 @@ func main() {
 	page := ui.NewPage(ui.PageConfig{View: m.page, Theme: &m.theme})
 	cfg := page.Config(config(m))
 	m.inv = cfg.Invalidator
+	// 跟随系统: a system light/dark switch rebuilds the theme on this thread
+	stopWatch := app.WatchSystemAppearance(func() {
+		if m.followSystem {
+			m.theme = m.buildTheme()
+			if m.inv != nil {
+				m.inv.Invalidate()
+			}
+		}
+	})
+	defer stopWatch()
 	cleanupOldUpdate()
 	var canvas gfx.Canvas
 	err := app.RunCanvas(cfg, &canvas)
@@ -836,6 +897,7 @@ func (m *model) page(c ui.C) {
 	m.c = c
 	theme := c.Theme()
 	m.publishMockRules()
+	m.drainMockHits()
 	m.drainConnEvents()
 	// Every tab's send effect is declared each paint, whether or not its tab
 	// is on screen: stopping would cancel the request in flight. A result is
@@ -943,14 +1005,22 @@ func (m *model) page(c ui.C) {
 						c.After(func() { m.aboutOpen = true })
 					}
 				})
-				themeBtn := ui.Button(c, themePresets[m.themeIdx].name).XSmall().Ghost().Tooltip("切换主题")
+				themeLabel := themePresets[m.themeIdx].name
+				if m.followSystem {
+					themeLabel = "跟随系统"
+				}
+				themeBtn := ui.Button(c, themeLabel).XSmall().Ghost().Tooltip("切换主题")
 				if themeBtn.Clicked() {
 					m.themeMenuOpen = true
 				}
 				ui.Menu(c, themeBtn, &m.themeMenuOpen, func(menu *ui.MenuItems) {
+					if menu.Item("跟随系统").Checked(m.followSystem).Clicked() {
+						m.c.After(func() { m.setFollowSystem(true) })
+					}
+					menu.Separator()
 					for i, p := range themePresets {
 						i := i
-						if menu.Item(p.name).Checked(i == m.themeIdx).Clicked() {
+						if menu.Item(p.name).Checked(!m.followSystem && i == m.themeIdx).Clicked() {
 							m.c.After(func() { m.setTheme(i) })
 						}
 					}
@@ -2465,17 +2535,17 @@ func (m *model) exportCollectionsJSON() []byte {
 
 // importCollectionsJSON merges an exported document: folders that do not exist
 // yet are appended, every request is added, and the counts are returned.
-func (m *model) importCollectionsJSON(data []byte) (int, int, error) {
+func (m *model) importCollectionsJSON(data []byte) (int, int, int, error) {
 	var doc collectionExport
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	// a foreign JSON (a Postman export, anything) unmarshals vacuously into
 	// the export shape: require our own markers before accepting it
 	if doc.Version == 0 && doc.App == "" && len(doc.Collections) == 0 && len(doc.Groups) == 0 {
-		return 0, 0, errors.New("不是有效的集合备份")
+		return 0, 0, 0, errors.New("不是有效的集合备份")
 	}
-	newGroups, newRequests := 0, 0
+	newGroups, added, updated := 0, 0, 0
 	existing := map[string]bool{}
 	for _, g := range m.groupNames() {
 		existing[g] = true
@@ -2493,12 +2563,27 @@ func (m *model) importCollectionsJSON(data []byte) (int, int, error) {
 			m.groups = append(m.groups, s.Group)
 			newGroups++
 		}
-		m.collections = append(m.collections, s)
-		newRequests++
+		match := matchCollection(s)
+		replaced := false
+		for i := range m.collections {
+			if match(m.collections[i]) {
+				id := m.collections[i].ID
+				m.collections[i] = s
+				m.collections[i].ID = id
+				replaced = true
+				break
+			}
+		}
+		if replaced {
+			updated++
+		} else {
+			m.collections = append(m.collections, s)
+			added++
+		}
 	}
 	m.rebuildCollRows()
 	m.persist()
-	return newGroups, newRequests, nil
+	return newGroups, added, updated, nil
 }
 
 // importCollectionsDialog offers the file picker for a collection backup.
@@ -2526,7 +2611,7 @@ func (m *model) onFileDrop(ev gfx.FileDropEvent) gfx.EventResult {
 				m.importPostmanFiles([]string{path})
 				continue
 			}
-			if _, _, jerr := m.importCollectionsJSON(data); jerr == nil {
+			if _, _, _, jerr := m.importCollectionsJSON(data); jerr == nil {
 				m.importCollectionsFromFile(path)
 				continue
 			}
@@ -2598,20 +2683,48 @@ func (m *model) importPostmanFiles(paths []string) {
 	if imported == 0 {
 		return
 	}
-	m.importPostmanResult(res)
-	m.toaster.Show("导入完成", fmt.Sprintf("%d 个文件：%d 个接口、%d 个环境", imported, len(res.collections), len(res.envSets)), ui.ToastSuccess)
+	added, updated := m.importPostmanResult(res)
+	m.toaster.Show("导入完成", fmt.Sprintf("%d 个文件：新增 %d、更新 %d、环境 %d", imported, added, updated, len(res.envSets)), ui.ToastSuccess)
 }
 
-// importPostmanResult merges a parsed Postman export into the store: new
-// groups and collection entries are appended, an env set with the same name
-// is overwritten by the import.
-func (m *model) importPostmanResult(res pmResult) {
+// importPostmanResult merges a parsed Postman export into the store: a group
+// that does not exist is added, an entry with the same name/folder/method/URL
+// updates the one that is there (a re-import never duplicates), and an env
+// set with the same name is overwritten.
+// matchCollection finds the collection entry a re-import updates: the same
+// name, folder, method and URL is the same interface, however many times its
+// export lands here.
+func matchCollection(s savedRequest) func(savedRequest) bool {
+	return func(e savedRequest) bool {
+		return e.Name == s.Name && e.Group == s.Group && e.Method == s.Method && e.URL == s.URL
+	}
+}
+
+func (m *model) importPostmanResult(res pmResult) (added, updated int) {
 	for _, g := range res.groups {
 		if !containsString(m.groups, g) {
 			m.groups = append(m.groups, g)
 		}
 	}
-	m.collections = append(m.collections, res.collections...)
+	for _, s := range res.collections {
+		match := matchCollection(s)
+		replaced := false
+		for i := range m.collections {
+			if match(m.collections[i]) {
+				id := m.collections[i].ID // the entry keeps its identity
+				m.collections[i] = s
+				m.collections[i].ID = id
+				replaced = true
+				break
+			}
+		}
+		if replaced {
+			updated++
+		} else {
+			m.collections = append(m.collections, s)
+			added++
+		}
+	}
 	for _, es := range res.envSets {
 		if idx := m.envIndex(es.Name); idx >= 0 {
 			m.envSets[idx].Vars = es.Vars
@@ -2621,6 +2734,7 @@ func (m *model) importPostmanResult(res pmResult) {
 	}
 	m.rebuildCollRows()
 	m.persist()
+	return added, updated
 }
 
 // importPostmanDialog picks Postman exports (collections or environments)
@@ -2645,12 +2759,12 @@ func (m *model) importCollectionsFromFile(path string) {
 		m.toaster.Show("导入失败", err.Error(), ui.ToastError)
 		return
 	}
-	newGroups, newRequests, err := m.importCollectionsJSON(data)
+	newGroups, added, updated, err := m.importCollectionsJSON(data)
 	if err != nil {
 		m.toaster.Show("导入失败", "文件不是有效的集合备份", ui.ToastError)
 		return
 	}
-	m.toaster.Show("已导入", fmt.Sprintf("%d 个接口、%d 个分组", newRequests, newGroups), ui.ToastSuccess)
+	m.toaster.Show("已导入", fmt.Sprintf("新增 %d · 更新 %d · 分组 %d", added, updated, newGroups), ui.ToastSuccess)
 }
 
 // exportCollectionsToFile offers a save picker and writes the document there.
@@ -2807,6 +2921,34 @@ func (m *model) mockPanel(c ui.C, theme *ui.Theme) {
 			}).Label("Mock 规则").Grow(1)
 			addRow(c, theme, "添加规则", func() { m.addMockRule() })
 		})
+		if m.mockOn || len(m.mockHitsLog) > 0 {
+			ui.Column(c).MaxHeight(170).Clip().Border(1, theme.Border).Radius(theme.Metrics.RadiusSurface).Background(theme.Card).Children(func() {
+				ui.Row(c).PadX(10).PadY(7).Gap(4).Background(theme.Muted).Children(func() {
+					ui.Text(c, fmt.Sprintf("命中记录 %d", len(m.mockHitsLog))).Muted().FontSize(12).Grow(1)
+					if ui.Button(c, "清空命中").Small().Ghost().Icon(icoTrash).IconOnly().Tooltip("清空命中记录").Clicked() {
+						m.mockHitsLog = nil
+					}
+				})
+				if len(m.mockHitsLog) == 0 {
+					ui.Row(c).Pad(12).Center().Children(func() {
+						ui.Text(c, "服务运行期间，每个请求都会记在这里；未匹配的请求标红。").Muted().FontSize(12)
+					})
+				}
+				for i := len(m.mockHitsLog) - 1; i >= 0; i-- { // newest first
+					h := m.mockHitsLog[i]
+					color, note := theme.Success, ""
+					if !h.Matched {
+						color, note = theme.Danger, " 无规则"
+					}
+					ui.Row(c).Gap(8).Items(ui.Center).PadY(2).Children(func() {
+						ui.Text(c, h.At).Mono().FontSize(11).Muted()
+						ui.Text(c, h.Method).Mono().FontSize(11).Color(methodColor(h.Method)).Width(40)
+						ui.Text(c, h.Path).FontSize(12).Grow(1).Ellipsis()
+						ui.Text(c, strconv.Itoa(h.Status)+note).Mono().FontSize(11).Color(color)
+					})
+				}
+			})
+		}
 	})
 }
 
@@ -3117,6 +3259,7 @@ func (m *model) tabStrip(c ui.C, theme *ui.Theme) {
 	ui.Row(c).Gap(6).Items(ui.Center).Children(func() {
 		ui.Scroll(c).Sideways().Grow(1).Height(34).Scrollbars().Children(func() {
 			ui.Row(c).Gap(4).Items(ui.Center).Children(func() {
+				idToTab := map[gfx.ID]int{}
 				for i := range m.tabs {
 					t := m.tabs[i]
 					id, active := t.id, i == m.tabIdx
@@ -3125,10 +3268,29 @@ func (m *model) tabStrip(c ui.C, theme *ui.Theme) {
 						base = theme.Card
 					}
 					title := m.tabTitle(t)
+					hitID := ui.ID(c)
+					idToTab[hitID] = i // the INDEX: reorderTab splices by index
+					dragged := m.tabDrag.Dragging() && m.tabDrag.Source() == hitID
 					chip := ui.Row(c.KeyInt(id)).Height(30).MaxWidth(190).PadX(10).Gap(6).Items(ui.Center).
 						Background(base).Radius(theme.Metrics.RadiusControl).
-						Hit(ui.ID(c), t.method+" "+title).Tooltip("切换到此标签（Ctrl+W 关闭）").
-						Hover(ui.Look{}.Background(theme.Hover)).Children(func() {
+						Hit(hitID, t.method+" "+title).Tooltip("切换到此标签（Ctrl+W 关闭）").
+						Hover(ui.Look{}.Background(theme.Hover))
+					if dragged {
+						chip = chip.Opacity(0.4)
+					}
+					chip = chip.DragSource(&m.tabDrag).DropTarget(&m.tabDrag,
+						func(source, target gfx.ID) bool { return source != target },
+						func(source, target gfx.ID) {
+							// the drop callback is the last paint's closure: its
+							// c is stale, so mutate the model directly instead
+							// of queuing through c.After
+							from, ok1 := idToTab[source]
+							to, ok2 := idToTab[target]
+							if ok1 && ok2 && from != to {
+								m.reorderTab(from, to)
+							}
+						},
+					).Children(func() {
 						ui.Icon(c, dotIcon(methodColor(t.method)))
 						ui.Text(c, title).FontSize(12).Ellipsis()
 						// Postman's orange dot: the request differs from the entry
@@ -4312,15 +4474,39 @@ func (m *model) confirmSaveDialog() {
 
 // ---- actions ----
 
-// setTheme applies preset i and remembers the choice.
+// setTheme applies preset i and remembers the choice; it leaves 跟随系统.
 func (m *model) setTheme(i int) {
-	if i < 0 || i >= len(themePresets) || i == m.themeIdx {
+	if i < 0 || i >= len(themePresets) || (!m.followSystem && i == m.themeIdx) {
 		return
 	}
+	m.followSystem = false
 	m.themeIdx = i
-	m.theme = themePresets[i].build()
+	m.theme = m.buildTheme()
 	m.persist()
 	m.invalidate()
+}
+
+// setFollowSystem lets the system's light/dark look pick the theme.
+func (m *model) setFollowSystem(on bool) {
+	if m.followSystem == on {
+		return
+	}
+	m.followSystem = on
+	m.theme = m.buildTheme()
+	m.persist()
+	m.invalidate()
+}
+
+// buildTheme resolves the model's theme: the chosen preset, or the system's
+// light/dark look while 跟随系统 is on. Read per paint through c.Theme().
+func (m *model) buildTheme() ui.Theme {
+	if m.followSystem {
+		if app.SystemAppearance() == app.AppearanceDark {
+			return ui.DarkTheme()
+		}
+		return ui.LightTheme()
+	}
+	return themePresets[min(max(m.themeIdx, 0), len(themePresets)-1)].build()
 }
 
 // buildOutgoing snapshots the current request for a send or code generation.
@@ -4799,20 +4985,21 @@ func (m *model) persist() {
 		tabs[i] = t.snapshot()
 	}
 	saveStore(storeData{
-		Collections: m.collections,
-		History:     m.history,
-		Groups:      m.groups,
-		EnvSets:     m.envSets,
-		ActiveEnv:   m.activeEnvName,
-		Tabs:        tabs,
-		ActiveTab:   m.tabIdx,
-		Theme:       m.themeIdx,
-		TimeoutSec:  m.timeoutSec,
-		MockRules:   m.mockRules,
-		MockPort:    m.mockPort,
-		Sidebar:     m.sidebar,
-		SplitSide:   int(m.splitSide.Pos),
-		SplitMain:   int(m.split.Pos),
+		Collections:  m.collections,
+		History:      m.history,
+		Groups:       m.groups,
+		EnvSets:      m.envSets,
+		ActiveEnv:    m.activeEnvName,
+		Tabs:         tabs,
+		ActiveTab:    m.tabIdx,
+		Theme:        m.themeIdx,
+		TimeoutSec:   m.timeoutSec,
+		MockRules:    m.mockRules,
+		MockPort:     m.mockPort,
+		Sidebar:      m.sidebar,
+		SplitSide:    int(m.splitSide.Pos),
+		SplitMain:    int(m.split.Pos),
+		FollowSystem: m.followSystem,
 	})
 }
 
