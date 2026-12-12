@@ -23,23 +23,37 @@ type curlRequest struct {
 var errCurlEmpty = errors.New("粘贴的内容里没有 cURL 命令")
 
 // curlTokens splits a pasted cURL command into argv the way the shell would:
-// '…' is literal, "…" honours \ escapes, \x and ^x escape outside quotes, and
-// \ or ^ before a newline joins the lines (bash and cmd continuations).
+// '…' is literal; "…" honours \ escapes; and inside cmd-style ^"…" quotes a
+// doubled ^"^" is one literal quote while the other ^x sequences strip the
+// caret. \ or ^ before a newline joins lines (bash and cmd continuations),
+// and in cmd quotes ^ plus two newlines keeps a newline inside the argument
+// (Chrome's "Copy as cURL (cmd)").
 func curlTokens(text string) []string {
-	text = strings.ReplaceAll(text, "\\\r\n", " ")
-	text = strings.ReplaceAll(text, "\\\n", " ")
-	text = strings.ReplaceAll(text, "^\r\n", " ")
-	text = strings.ReplaceAll(text, "^\n", " ")
 	var tokens []string
 	var cur strings.Builder
 	hasToken := false
-	inSingle, inDouble := false, false
+	inSingle, inDouble, winQuote := false, false, false
 	flush := func() {
 		if hasToken {
 			tokens = append(tokens, cur.String())
 			cur.Reset()
 			hasToken = false
 		}
+	}
+	at := func(i int) byte {
+		if i < len(text) {
+			return text[i]
+		}
+		return 0
+	}
+	newlineLen := func(i int) int {
+		if at(i) == '\r' && at(i+1) == '\n' {
+			return 2
+		}
+		if at(i) == '\n' || at(i) == '\r' {
+			return 1
+		}
+		return 0
 	}
 	for i := 0; i < len(text); i++ {
 		c := text[i]
@@ -51,9 +65,32 @@ func curlTokens(text string) []string {
 				cur.WriteByte(c)
 			}
 		case inDouble:
-			if c == '"' {
+			switch {
+			case c == '"' && !winQuote:
 				inDouble = false
-			} else if c == '\\' && i+1 < len(text) {
+			case c == '"':
+				// A bare quote closes even a cmd argument; Chrome itself always
+				// writes the closing caret, but hand-edited input may not.
+				inDouble = false
+				winQuote = false
+			case c == '^' && winQuote && at(i+1) == '"' && at(i+2) == '^' && at(i+3) == '"':
+				// Chrome writes a literal quote inside a cmd argument as ^"^".
+				cur.WriteByte('"')
+				i += 3
+			case c == '^' && winQuote && at(i+1) == '"':
+				inDouble = false
+				winQuote = false
+				i++
+			case c == '^' && winQuote && newlineLen(i+1) > 0:
+				cur.WriteByte('\n')
+				i += newlineLen(i + 1)
+				if n := newlineLen(i + 1); n > 0 {
+					i += n
+				}
+			case c == '^' && winQuote && i+1 < len(text):
+				i++
+				cur.WriteByte(text[i])
+			case c == '\\' && i+1 < len(text):
 				i++
 				if n := text[i]; n == '"' || n == '\\' || n == '$' || n == '`' {
 					cur.WriteByte(n)
@@ -61,16 +98,32 @@ func curlTokens(text string) []string {
 					cur.WriteByte('\\')
 					cur.WriteByte(n)
 				}
-			} else {
+			default:
 				cur.WriteByte(c)
 			}
 		case c == '\'':
 			inSingle = true
 			hasToken = true
+		case c == '$' && at(i+1) == '\'':
+			inSingle = true
+			hasToken = true
+			i++
 		case c == '"':
 			inDouble = true
+			winQuote = false
 			hasToken = true
-		case (c == '\\' || c == '^') && i+1 < len(text):
+		case c == '^' && at(i+1) == '"':
+			inDouble = true
+			winQuote = true
+			hasToken = true
+			i++
+		case (c == '\\' || c == '^') && newlineLen(i+1) > 0:
+			i += newlineLen(i + 1) // line continuation
+		case c == '\\' && i+1 < len(text):
+			i++
+			cur.WriteByte(text[i])
+			hasToken = true
+		case c == '^' && i+1 < len(text):
 			i++
 			cur.WriteByte(text[i])
 			hasToken = true
@@ -85,6 +138,15 @@ func curlTokens(text string) []string {
 	return tokens
 }
 
+// isCurlCommand reports whether tok names the curl binary: "curl", "curl.exe"
+// or a path ending in either.
+func isCurlCommand(tok string) bool {
+	if i := strings.LastIndexAny(tok, `/\`); i >= 0 {
+		tok = tok[i+1:]
+	}
+	return strings.ToLower(strings.TrimSuffix(tok, ".exe")) == "curl"
+}
+
 // parseCurl parses a pasted cURL command into the editor's fields.
 func parseCurl(text string) (curlRequest, error) {
 	tokens := curlTokens(text)
@@ -97,6 +159,9 @@ func parseCurl(text string) (curlRequest, error) {
 	getFlag := false
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
+		if i == 0 && isCurlCommand(tok) {
+			continue
+		}
 		arg := func() (string, bool) {
 			if i+1 < len(tokens) {
 				i++
@@ -105,8 +170,6 @@ func parseCurl(text string) (curlRequest, error) {
 			return "", false
 		}
 		switch tok {
-		case "curl":
-			// the command name itself
 		case "-X", "--request":
 			if v, ok := arg(); ok {
 				req.method = strings.ToUpper(v)

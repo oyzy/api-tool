@@ -133,3 +133,82 @@ func TestCurlImportFillsEditor(t *testing.T) {
 		t.Fatalf("params = %+v, want page filled from the URL", m.t().params)
 	}
 }
+
+func TestParseCurlChromeCmd(t *testing.T) {
+	text := `curl --url ^"https://api.example.com/users?page=2^" ^
+  -H ^"accept: application/json^" ^
+  -H ^"content-type: application/json^" ^
+  --data-raw ^"^{^"^"name^"^":^"^"张三^"^"^}^" ^
+  --compressed`
+	req, err := parseCurl(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.method != "POST" {
+		t.Fatalf("method = %s, want POST", req.method)
+	}
+	if req.url != "https://api.example.com/users?page=2" {
+		t.Fatalf("url = %q, want the quotes stripped", req.url)
+	}
+	if len(req.headers) != 2 || req.headers[0].Key != "accept" || req.headers[1].Key != "content-type" {
+		t.Fatalf("headers = %+v", req.headers)
+	}
+	if req.body != `{"name":"张三"}` || req.bodyType != "json" {
+		t.Fatalf("body = %q type = %q", req.body, req.bodyType)
+	}
+}
+
+func TestParseCurlExe(t *testing.T) {
+	req, err := parseCurl(`curl.exe 'https://x/api' -H 'Accept: */*'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.url != "https://x/api" {
+		t.Fatalf("url = %q, want the real URL after curl.exe", req.url)
+	}
+	if len(req.headers) != 1 || req.headers[0].Key != "Accept" {
+		t.Fatalf("headers = %+v", req.headers)
+	}
+}
+
+func TestParseCurlChromeCmdMultilineBody(t *testing.T) {
+	text := `curl --url ^"https://x^" --data-raw ^"{^
+
+^"^"a^"^":1^}^"`
+	req, err := parseCurl(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.url != "https://x" {
+		t.Fatalf("url = %q", req.url)
+	}
+	if req.body != "{\n\"a\":1}" {
+		t.Fatalf("body = %q, want the embedded newline kept", req.body)
+	}
+	if req.bodyType != "json" {
+		t.Fatalf("bodyType = %q, want json", req.bodyType)
+	}
+}
+
+func TestCurlImportDialog(t *testing.T) {
+	m := newModel()
+	driver := open(t, m)
+
+	click(t, driver, "导入集合")
+	waitFor(t, driver, func() bool { return onScreen(t, driver, "cURL 命令…") })
+	click(t, driver, "cURL 命令…")
+	waitFor(t, driver, func() bool { return m.importOpen })
+
+	m.importText = `curl --url ^"https://api.example.com/users?page=2^" ^
+  -H ^"accept: application/json^" ^
+  --data-raw ^"{^"^"ok^"^":true^}"^"`
+	click(t, driver, "解析并导入")
+	waitFor(t, driver, func() bool { return !m.importOpen })
+
+	if m.t().url != "https://api.example.com/users?page=2" || m.t().method != "POST" {
+		t.Fatalf("editor = %s %q", m.t().method, m.t().url)
+	}
+	if m.t().body != `{"ok":true}` || m.t().bodyType != "json" {
+		t.Fatalf("body = %q type = %q", m.t().body, m.t().bodyType)
+	}
+}
