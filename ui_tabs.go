@@ -505,3 +505,9 @@ func (m *model) tabStrip(c ui.C, theme *ui.Theme) {
 		}
 	})
 }
+
+// newRequest opens a fresh tab; the one behind keeps what it held, so an
+// in-progress request is never lost by Ctrl+N or the 新建 button.
+func (m *model) newRequest() {
+	m.openTab()
+}

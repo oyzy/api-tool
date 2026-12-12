@@ -294,3 +294,30 @@ func (t *tabState) applySaved(s savedRequest) {
 	t.auth = s.Auth
 	t.assertions = append([]assertion(nil), s.Assertions...)
 }
+
+// persist writes the whole store, open tabs included: every collection
+// mutation, send and save checkpoints the workspace, and RunCanvas's caller
+// persists once more when the window closes.
+func (m *model) persist() {
+	tabs := make([]savedTab, len(m.tabs))
+	for i, t := range m.tabs {
+		tabs[i] = t.snapshot()
+	}
+	saveStore(storeData{
+		Collections:  m.collections,
+		History:      m.history,
+		Groups:       m.groups,
+		EnvSets:      m.envSets,
+		ActiveEnv:    m.activeEnvName,
+		Tabs:         tabs,
+		ActiveTab:    m.tabIdx,
+		Theme:        m.themeIdx,
+		TimeoutSec:   m.timeoutSec,
+		MockRules:    m.mockRules,
+		MockPort:     m.mockPort,
+		Sidebar:      m.sidebar,
+		SplitSide:    int(m.splitSide.Pos),
+		SplitMain:    int(m.split.Pos),
+		FollowSystem: m.followSystem,
+	})
+}

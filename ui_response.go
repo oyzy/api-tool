@@ -472,3 +472,19 @@ func cappedLines(body string, limit int) []string {
 	kept := append([]string(nil), lines[:limit]...)
 	return append(kept, fmt.Sprintf("…（响应过大，仅显示前 %d 行，共 %d 行；复制响应体仍为完整内容）", limit, len(lines)))
 }
+
+// addAssertionFromResponse creates a JSON-path assertion for a response row
+// (expecting what the response currently carries) and opens the 断言 editor.
+func (m *model) addAssertionFromResponse(row int) {
+	path, _, ok := m.t().jsonPathOf(row)
+	if !ok || path == "" {
+		return
+	}
+	value := ""
+	if row >= 0 && row < len(m.t().jsonRows) {
+		value = m.t().jsonRows[row].jsonRawValue()
+	}
+	t := m.t()
+	t.assertions = append(t.assertions, assertion{Kind: "json", Target: path, Value: value})
+	t.reqTab = "断言"
+}

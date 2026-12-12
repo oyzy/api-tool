@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
 )
@@ -136,4 +137,39 @@ func themeNames() []string {
 		names[i] = p.name
 	}
 	return names
+}
+
+// setTheme applies preset i and remembers the choice; it leaves 跟随系统.
+func (m *model) setTheme(i int) {
+	if i < 0 || i >= len(themePresets) || (!m.followSystem && i == m.themeIdx) {
+		return
+	}
+	m.followSystem = false
+	m.themeIdx = i
+	m.theme = m.buildTheme()
+	m.persist()
+	m.invalidate()
+}
+
+// setFollowSystem lets the system's light/dark look pick the theme.
+func (m *model) setFollowSystem(on bool) {
+	if m.followSystem == on {
+		return
+	}
+	m.followSystem = on
+	m.theme = m.buildTheme()
+	m.persist()
+	m.invalidate()
+}
+
+// buildTheme resolves the model's theme: the chosen preset, or the system's
+// light/dark look while 跟随系统 is on. Read per paint through c.Theme().
+func (m *model) buildTheme() ui.Theme {
+	if m.followSystem {
+		if app.SystemAppearance() == app.AppearanceDark {
+			return ui.DarkTheme()
+		}
+		return ui.LightTheme()
+	}
+	return themePresets[min(max(m.themeIdx, 0), len(themePresets)-1)].build()
 }

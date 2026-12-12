@@ -193,3 +193,11 @@ func (m *model) stopMockServer() {
 func (m *model) mockAddr() string {
 	return "http://127.0.0.1:" + strconv.Itoa(m.mockPortOrDefault())
 }
+
+// mockEditRule is the rule the dialog edits, or nil.
+func (m *model) mockEditRule() *mockRule {
+	if m.mockEdit < 0 || m.mockEdit >= len(m.mockRules) {
+		return nil
+	}
+	return &m.mockRules[m.mockEdit]
+}

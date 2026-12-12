@@ -689,3 +689,9 @@ func (m *model) removeFormField(i int) {
 	}
 	m.t().formFields = append(m.t().formFields[:i], m.t().formFields[i+1:]...)
 }
+
+func (m *model) copyCode(lang string) {
+	code := generateCode(lang, m.buildOutgoing(), m.t().followRedirects)
+	_ = app.SetClipboardText(code)
+	m.toaster.Show("已复制", langLabel(lang)+" 代码已复制到剪贴板", ui.ToastSuccess)
+}

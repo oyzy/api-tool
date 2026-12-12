@@ -482,3 +482,48 @@ func (m *model) confirmSaveDialog() {
 	m.rebuildCollRows()
 	m.persist()
 }
+
+// openVarDialog prefills the save-as-variable dialog from a response JSON
+// row: the name comes from the node's path, the value from the node itself.
+func (m *model) openVarDialog(row int) {
+	path, leaf, ok := m.t().jsonPathOf(row)
+	if !ok {
+		return
+	}
+	m.varName = varNameFor(path, leaf)
+	m.varValue = m.t().jsonRows[row].jsonRawValue()
+	m.varEnv = m.activeEnvName
+	m.varOpen = true
+}
+
+// openDataDirDialog opens the switch dialog with nothing chosen yet: the
+// location comes from the folder picker or the 恢复默认位置 button.
+func (m *model) openDataDirDialog() {
+	m.dataDirNew = ""
+	m.dataDirOpen = true
+}
+
+// switchDataDir points the store at dir and reloads everything from it. The
+// current state is checkpointed into the old location first, and the pointer
+// file makes the choice survive restarts. An empty dir restores the default.
+func (m *model) switchDataDir(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		dir = storePath() // back to the default location
+	}
+	if !strings.HasSuffix(strings.ToLower(dir), ".json") {
+		dir = filepath.Join(dir, "data.json") // the dialog asks for a directory
+	}
+	if dir == storeFile() {
+		return nil
+	}
+	m.persist() // checkpoint into the old location
+	if dir == storePath() {
+		saveLocationOverride("")
+	} else {
+		saveLocationOverride(dir)
+	}
+	dataPath = dir
+	m.applyStore(loadStore())
+	return nil
+}

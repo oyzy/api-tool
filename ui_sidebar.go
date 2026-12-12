@@ -646,3 +646,53 @@ func (m *model) exportEnvSet(i int) {
 	}
 	m.toaster.Show("已导出", path, ui.ToastSuccess)
 }
+
+// saveEnvVar writes a variable into the active environment set, updating in
+// place when the name already exists.
+func (m *model) saveEnvVar(name, value string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		m.toaster.Show("变量名不能为空", "给变量起个名字再保存", ui.ToastError)
+		return
+	}
+	env := m.varEnv
+	if env == "" || m.envIndex(env) < 0 {
+		env = m.activeEnvName
+	}
+	idx := m.envIndex(env)
+	for i := range m.envSets[idx].Vars {
+		if m.envSets[idx].Vars[i].Key == name {
+			m.envSets[idx].Vars[i].Value = value
+			m.persist()
+			m.toaster.Show("变量已更新", "{{"+name+"}}（环境 "+env+"）", ui.ToastSuccess)
+			return
+		}
+	}
+	m.envSets[idx].Vars = append(m.envSets[idx].Vars, kv{Key: name, Value: value})
+	m.persist()
+	m.toaster.Show("已存入环境 "+env, "{{"+name+"}} 可在任意请求里引用", ui.ToastSuccess)
+}
+
+// applyExtractedVars merges extracted runtime variables into the ACTIVE
+// environment (update in place, append new) — the runner's chain: one step's
+// response feeds the next step's {{references}}.
+func (m *model) applyExtractedVars(vars []kv) {
+	if len(vars) == 0 {
+		return
+	}
+	idx := m.activeEnvIndex()
+	for _, v := range vars {
+		applied := false
+		for i := range m.envSets[idx].Vars {
+			if m.envSets[idx].Vars[i].Key == v.Key {
+				m.envSets[idx].Vars[i].Value = v.Value
+				applied = true
+				break
+			}
+		}
+		if !applied {
+			m.envSets[idx].Vars = append(m.envSets[idx].Vars, v)
+		}
+	}
+	m.persist()
+}
