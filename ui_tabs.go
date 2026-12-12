@@ -52,6 +52,9 @@ type tabState struct {
 	// is a fresh request (a save then appends)
 	editing int
 	histID  int64 // the history entry this tab's send created (0 = none)
+	// fromHistory marks a tab opened from a history entry; entries saved
+	// before response snapshots existed have no response to show.
+	fromHistory bool
 
 	// the response
 	resp      *httpResult

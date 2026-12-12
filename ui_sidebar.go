@@ -569,7 +569,10 @@ func (m *model) loadHistory(i int) {
 	}
 	t := m.openTab()
 	t.editing = -1
-	t.applySaved(m.history[i])
+	t.fromHistory = true
+	s := m.history[i]
+	t.applySaved(s)
+	t.applyStoredResponse(s)
 }
 
 // activeEnvIndex returns the index of the env set whose name matches

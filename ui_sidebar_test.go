@@ -4,8 +4,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestAddEnvVarShowsRow(t *testing.T) {
@@ -284,5 +286,158 @@ func TestMultipleEnvs(t *testing.T) {
 	}
 	if m.activeEnvName != "默认" {
 		t.Fatalf("activeEnvName = %q, want 默认", m.activeEnvName)
+	}
+}
+
+// TestHistoryKeepsResponseSnapshot: a finished send stores the response with
+// its history entry and persists it, so reopening the entry can show it.
+func TestHistoryKeepsResponseSnapshot(t *testing.T) {
+	_ = os.Remove(dataPath)
+	_ = os.Remove(dataPath + ".bak")
+	defer func() {
+		_ = os.Remove(dataPath)
+		_ = os.Remove(dataPath + ".bak")
+	}()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Trace", "abc123")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	m := newModel()
+	freshTabs(m)
+	driver := open(t, m)
+	m.t().url = srv.URL + "/users?page=2"
+	m.t().method = "POST"
+	click(t, driver, "发送")
+	waitFor(t, driver, func() bool { return m.t().resp != nil && !m.t().sending })
+
+	h := m.history[0]
+	if h.Status != http.StatusCreated || h.RespBody != `{"ok":true}` || h.RespErr != "" {
+		t.Fatalf("snapshot = status %d body %q err %q", h.Status, h.RespBody, h.RespErr)
+	}
+	if h.RespSize != len(`{"ok":true}`) || h.RespTruncated {
+		t.Fatalf("size = %d truncated = %v", h.RespSize, h.RespTruncated)
+	}
+	if !strings.Contains(h.RespStatus, "201") {
+		t.Fatalf("status text = %q, want 201", h.RespStatus)
+	}
+	found := false
+	for _, row := range h.RespHeaders {
+		if strings.EqualFold(row.Key, "X-Trace") && row.Value == "abc123" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("headers = %+v, want X-Trace", h.RespHeaders)
+	}
+
+	// the snapshot is part of the workspace file: a restart gets it back
+	data := loadStore()
+	if len(data.History) == 0 || data.History[0].RespBody != `{"ok":true}` {
+		t.Fatalf("stored history = %+v, want the response body", data.History)
+	}
+}
+
+// TestLoadHistoryRestoresResponse: opening a history entry shows the request
+// and the response kept with it, painted in the response area.
+func TestLoadHistoryRestoresResponse(t *testing.T) {
+	m := newModel()
+	freshTabs(m)
+	driver := open(t, m)
+	body := `{"error":"not found"}`
+	m.history = []savedRequest{{
+		ID:          7,
+		Name:        "GET https://api.example.com/users",
+		Method:      "GET",
+		URL:         "https://api.example.com/users",
+		Time:        "2026-01-02 03:04:05",
+		Status:      http.StatusNotFound,
+		Ms:          42,
+		RespStatus:  "404 Not Found",
+		RespHeaders: []kv{{Key: "Content-Type", Value: "application/json"}},
+		RespBody:    body,
+		RespSize:    len(body),
+	}}
+	m.rebuildHistRows()
+	m.loadHistory(0)
+	m.invalidate()
+
+	tab := m.t()
+	if tab.method != "GET" || tab.url != "https://api.example.com/users" {
+		t.Fatalf("editor = %s %q", tab.method, tab.url)
+	}
+	if tab.resp == nil || tab.resp.Status != http.StatusNotFound {
+		t.Fatalf("resp = %+v, want the stored 404", tab.resp)
+	}
+	if tab.resp.Body != body || len(tab.resp.Headers) != 1 || tab.resp.StatusText != "404 Not Found" {
+		t.Fatalf("resp = body %q headers %+v status text %q", tab.resp.Body, tab.resp.Headers, tab.resp.StatusText)
+	}
+	if !strings.Contains(tab.respMeta, "42 ms") {
+		t.Fatalf("respMeta = %q, want the stored timing", tab.respMeta)
+	}
+	waitFor(t, driver, func() bool { return shows(driver, "not found") })
+
+	// an entry from before snapshots existed opens with an empty response
+	m.history = append([]savedRequest{{
+		ID: 8, Method: "GET", URL: "https://api.example.com/old", Time: "2020-01-01 00:00:00",
+	}}, m.history...)
+	m.rebuildHistRows()
+	m.loadHistory(0)
+	m.invalidate()
+	if m.t().resp != nil {
+		t.Fatalf("legacy entry resp = %+v, want nil", m.t().resp)
+	}
+	waitFor(t, driver, func() bool { return shows(driver, "没有保存响应快照") })
+}
+
+func TestCapHistoryBody(t *testing.T) {
+	if got, cut := capHistoryBody("hello"); got != "hello" || cut {
+		t.Fatalf("small = %q cut = %v", got, cut)
+	}
+
+	exact := strings.Repeat("a", maxHistoryBody)
+	if got, cut := capHistoryBody(exact); got != exact || cut {
+		t.Fatalf("exact body changed: len = %d cut = %v", len(got), cut)
+	}
+
+	big := strings.Repeat("a", maxHistoryBody) + "tail"
+	got, cut := capHistoryBody(big)
+	if !cut || !strings.HasPrefix(got, strings.Repeat("a", 1024)) || !strings.Contains(got, "历史仅保留") {
+		t.Fatalf("big: len = %d cut = %v", len(got), cut)
+	}
+
+	// a cut in the middle of a rune steps back: the stored text stays valid
+	body := strings.Repeat("a", maxHistoryBody-1) + "中" + "tail"
+	got, cut = capHistoryBody(body)
+	if !cut || !utf8.ValidString(got) || !strings.HasPrefix(got, strings.Repeat("a", maxHistoryBody-1)) || strings.Contains(got, "中") {
+		t.Fatalf("rune cut: len = %d cut = %v valid = %v", len(got), cut, utf8.ValidString(got))
+	}
+}
+
+func TestTrimHistoryResponses(t *testing.T) {
+	m := newModel()
+	m.history = make([]savedRequest, maxHistoryResponses+3)
+	for i := range m.history {
+		m.history[i].RespStatus = "200 OK"
+		m.history[i].RespBody = "body"
+		m.history[i].RespHeaders = []kv{{Key: "X-Test", Value: "1"}}
+		m.history[i].RespSize = 4
+		m.history[i].RespErr = "err"
+		m.history[i].RespTruncated = true
+	}
+	m.trimHistoryResponses()
+	for i, h := range m.history {
+		if i < maxHistoryResponses {
+			if h.RespStatus != "200 OK" || h.RespBody != "body" || len(h.RespHeaders) != 1 || h.RespSize != 4 || h.RespErr != "err" || !h.RespTruncated {
+				t.Fatalf("entry %d lost its snapshot: %+v", i, h)
+			}
+			continue
+		}
+		if h.RespStatus != "" || h.RespBody != "" || h.RespHeaders != nil || h.RespSize != 0 || h.RespErr != "" || h.RespTruncated {
+			t.Fatalf("entry %d kept its snapshot past the cap: %+v", i, h)
+		}
 	}
 }

@@ -28,12 +28,23 @@ type authConfig struct {
 // savedRequest is one saved collection item or one history entry. Group names
 // the folder it sits in; empty is the implicit 未分组.
 type savedRequest struct {
-	ID         int64 // unique id for in-place updates (e.g. the status lands after the entry is created)
-	Name       string
-	Group      string
-	Time       string
-	Status     int   // the response's HTTP status; 0 while the request is in flight
-	Ms         int64 // how long the request took, in milliseconds; 0 while in flight
+	ID     int64 // unique id for in-place updates (e.g. the status lands after the entry is created)
+	Name   string
+	Group  string
+	Time   string
+	Status int   // the response's HTTP status; 0 while the request is in flight
+	Ms     int64 // how long the request took, in milliseconds; 0 while in flight
+
+	// the response snapshot history keeps, so reopening an entry shows what
+	// that send returned. Collections leave these zero (a saved request has no
+	// response), and omitempty keeps them out of collection exports.
+	RespStatus    string `json:",omitempty"` // e.g. "200 OK": the live response's reason phrase
+	RespHeaders   []kv   `json:",omitempty"`
+	RespBody      string `json:",omitempty"`
+	RespSize      int    `json:",omitempty"`
+	RespErr       string `json:",omitempty"`
+	RespTruncated bool   `json:",omitempty"`
+
 	Method     string
 	URL        string
 	Params     []kv

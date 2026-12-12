@@ -3,9 +3,11 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
@@ -65,6 +67,10 @@ func (m *model) responsePanel(c ui.C, theme *ui.Theme) {
 				}
 			})
 			ui.Divider(c)
+			if m.t().resp == nil && !m.t().sending && m.t().fromHistory {
+				ui.Text(c, "这条历史记录没有保存响应快照（旧版本只记录请求）；重新发送后即可查看结果。").
+					Muted().FontSize(12).PadX(10).PadY(6)
+			}
 			if m.running || len(m.runResults) > 0 {
 				m.runResultsPanel(c, theme)
 			}
@@ -460,6 +466,43 @@ func (t *tabState) showRespHistory(idx int) {
 	t.rebuildJSONRows()
 	t.respLines = cappedLines(run.res.Body, maxTextLines)
 	t.respMeta = fmt.Sprintf("%d ms · %s", run.res.Elapsed.Milliseconds(), formatSize(run.res.Size))
+}
+
+// applyStoredResponse shows the snapshot kept with a history entry, so
+// reopening history shows what that send returned. Entries saved before
+// snapshots existed have none; it reports whether one was shown.
+func (t *tabState) applyStoredResponse(s savedRequest) bool {
+	if s.Status == 0 && s.RespBody == "" && s.RespErr == "" && len(s.RespHeaders) == 0 {
+		return false
+	}
+	size := s.RespSize
+	if size == 0 {
+		size = len(s.RespBody)
+	}
+	statusText := s.RespStatus
+	if statusText == "" {
+		// entries written before the status text was kept
+		statusText = http.StatusText(s.Status)
+	}
+	r := httpResult{
+		Status:     s.Status,
+		StatusText: statusText,
+		Elapsed:    time.Duration(s.Ms) * time.Millisecond,
+		Size:       size,
+		Headers:    append([]kv(nil), s.RespHeaders...),
+		Body:       s.RespBody,
+		Err:        s.RespErr,
+	}
+	t.respHistory = []respRun{{res: r}}
+	t.respHistIdx = -1
+	t.respTab = "响应体"
+	t.respView = "树"
+	if s.RespTruncated {
+		// a truncated body may no longer parse; show it as the text it is
+		t.respView = "文本"
+	}
+	t.showRespHistory(0)
+	return true
 }
 
 // cappedLines splits a body into lines and bounds the display, appending a

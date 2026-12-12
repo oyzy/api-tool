@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/vivaui/viva/ui"
 )
@@ -11,6 +12,9 @@ import (
 const (
 	maxTreeBytes = 10 << 20 // responses past this skip the JSON tree
 	maxTextLines = 2000     // text-view lines shown before truncation
+
+	maxHistoryBody      = 128 << 10 // response bytes kept per history entry
+	maxHistoryResponses = 50        // newest entries that keep a response
 )
 
 // buildOutgoing snapshots the current request for a send or code generation.
@@ -58,8 +62,37 @@ func (m *model) send() {
 	if len(m.history) > 200 {
 		m.history = m.history[:200]
 	}
+	m.trimHistoryResponses()
 	m.rebuildHistRows()
 	m.persist()
+}
+
+// trimHistoryResponses drops the snapshots of entries past the newest
+// maxHistoryResponses: rewriting the store after every send stays small, and
+// the recent history — the part one actually reopens — keeps its responses.
+func (m *model) trimHistoryResponses() {
+	for i := maxHistoryResponses; i < len(m.history); i++ {
+		h := &m.history[i]
+		h.RespStatus = ""
+		h.RespHeaders = nil
+		h.RespBody = ""
+		h.RespSize = 0
+		h.RespErr = ""
+		h.RespTruncated = false
+	}
+}
+
+// capHistoryBody bounds the body a history entry keeps. A cut inside a rune is
+// pulled back to the rune's start so the stored text stays valid UTF-8.
+func capHistoryBody(body string) (string, bool) {
+	if len(body) <= maxHistoryBody {
+		return body, false
+	}
+	cut := maxHistoryBody
+	for cut > 0 && !utf8.RuneStart(body[cut]) {
+		cut--
+	}
+	return body[:cut] + "\n…（历史仅保留响应前 128 KiB，完整响应请重新发送）", true
 }
 
 // applyResult stores a finished send in the tab that started it: the request
@@ -88,12 +121,21 @@ func (m *model) applyResult(i int, r httpResult, err error) {
 	// the JSON tree is the expensive view: past a size cap the response falls
 	// back to the text view, and the text view itself shows a bounded number
 	// of lines (复制响应体 always carries the full body).
-	// the response's status lands in the history entry this tab created
+	// the response lands in the history entry this tab created: the chips on
+	// the row plus the snapshot reopening it shows
 	if t.histID != 0 {
 		for hi := range m.history {
 			if m.history[hi].ID == t.histID {
-				m.history[hi].Status = r.Status
-				m.history[hi].Ms = r.Elapsed.Milliseconds()
+				body, truncated := capHistoryBody(r.Body)
+				h := &m.history[hi]
+				h.Status = r.Status
+				h.Ms = r.Elapsed.Milliseconds()
+				h.RespStatus = r.StatusText
+				h.RespHeaders = append([]kv(nil), r.Headers...)
+				h.RespBody = body
+				h.RespSize = r.Size
+				h.RespErr = r.Err
+				h.RespTruncated = truncated
 				m.rebuildHistRows()
 				m.persist()
 				break
