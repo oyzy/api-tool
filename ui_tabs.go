@@ -2,9 +2,10 @@ package main
 
 import (
 	"fmt"
+	"strings"
+
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
-	"strings"
 )
 
 // tabState is one open request tab: the editor's fields, the two-way sync's

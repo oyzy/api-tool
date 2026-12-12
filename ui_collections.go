@@ -1,10 +1,11 @@
 package main
 
 import (
-	"github.com/vivaui/viva/app"
-	"github.com/vivaui/viva/ui"
 	"strconv"
 	"strings"
+
+	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/ui"
 )
 
 // collRow is one visible row of the collection tree: a group header or a

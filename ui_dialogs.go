@@ -3,11 +3,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/vivaui/viva/app"
-	"github.com/vivaui/viva/ui"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/ui"
 )
 
 // mockDialog edits one rule's status and body; the method and path edit
