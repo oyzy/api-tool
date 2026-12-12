@@ -69,7 +69,7 @@ jobs:
           path: apitool-darwin-arm64
 
   macos-intel:
-    runs-on: macos-13
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -91,6 +91,9 @@ jobs:
         with:
           merge-multiple: true
           path: dist
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum apitool-* > checksums.txt
       - name: Create release (tolerate one made outside CI)
         env:
           GH_TOKEN: ${{ github.token }}
