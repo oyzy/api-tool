@@ -1691,6 +1691,16 @@ func TestThemePresets(t *testing.T) {
 	}
 }
 
+// platformAsset is the release asset fetchUpdate picks on this machine:
+// apitool-<goos>-<arch>, plus .exe on Windows.
+func platformAsset() string {
+	name := "apitool-" + runtime.GOOS + "-" + runtime.GOARCH
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return name
+}
+
 // TestUpdateCheck covers the version gate: semver comparison, picking the
 // platform's asset out of a release, and a full check against a fake
 // releases/latest endpoint (newer, equal and broken payloads).
@@ -1720,7 +1730,7 @@ func TestUpdateCheck(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		fmt.Fprintf(w, `{"tag_name":"v9.9.9","html_url":"https://github.com/oyzy/api-tool/releases/tag/v9.9.9","body":"修复与改进","assets":[{"name":"apitool-windows-amd64.exe","size":123,"browser_download_url":"%s/win.exe"}]}`, srvAssetBase)
+		fmt.Fprintf(w, `{"tag_name":"v9.9.9","html_url":"https://github.com/oyzy/api-tool/releases/tag/v9.9.9","body":"修复与改进","assets":[{"name":"%s","size":123,"browser_download_url":"%s/win.exe"}]}`, platformAsset(), srvAssetBase)
 	}))
 	defer srv.Close()
 	srvAssetBase = srv.URL
@@ -1733,7 +1743,7 @@ func TestUpdateCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info.available || info.version != "v9.9.9" || info.assetName != "apitool-windows-amd64.exe" || info.notes != "修复与改进" {
+	if !info.available || info.version != "v9.9.9" || info.assetName != platformAsset() || info.notes != "修复与改进" {
 		t.Fatalf("update info = %+v", info)
 	}
 	if info.upToDate {
@@ -1978,12 +1988,12 @@ func TestUpdateChecksum(t *testing.T) {
 		switch r.URL.Path {
 		case "/repos/" + repoSlug + "/releases/latest":
 			fmt.Fprintf(w, `{"tag_name":"v9.9.9","assets":[`+
-				`{"name":"apitool-windows-amd64.exe","size":%d,"browser_download_url":"%s/bin"},`+
-				`{"name":"checksums.txt","size":99,"browser_download_url":"%s/sums"}]}`, len(payload), srv.URL, srv.URL)
+				`{"name":"%s","size":%d,"browser_download_url":"%s/bin"},`+
+				`{"name":"checksums.txt","size":99,"browser_download_url":"%s/sums"}]}`, platformAsset(), len(payload), srv.URL, srv.URL)
 		case "/bin":
 			w.Write(payload)
 		case "/sums":
-			fmt.Fprintf(w, "%s  apitool-windows-amd64.exe\n%s  other-file", hash, strings.Repeat("0", 64))
+			fmt.Fprintf(w, "%s  %s\n%s  other-file", hash, platformAsset(), strings.Repeat("0", 64))
 		}
 	}))
 	defer srv.Close()
