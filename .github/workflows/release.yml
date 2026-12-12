@@ -94,9 +94,60 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: sha256sum apitool-* > checksums.txt
-      - name: Create release (tolerate one made outside CI)
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||             gh release create "$GITHUB_REF_NAME" --generate-notes --notes " See the repository README for what is new."
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          set -u
+          api="https://api.github.com/repos/${{ github.repository }}"
+          tag="${{ github.ref_name }}"
+          auth="Authorization: Bearer $GH_TOKEN"
+          accept="Accept: application/vnd.github+json"
+          log=/tmp/release.log
+          : > "$log"
+
+          http() { curl -sS -o "$1" -w '%{http_code}' "${@:2}" || echo 000; }
+
+          code=$(http /tmp/release.json -H "$auth" -H "$accept" "$api/releases/tags/$tag")
+          if [ "$code" = "404" ]; then
+            payload=$(jq -nc --arg tag "$tag" '{tag_name:$tag, name:$tag, generate_release_notes:true}')
+            code=$(http /tmp/release.json -X POST -H "$auth" -H "$accept" \
+              -H 'Content-Type: application/json' -d "$payload" "$api/releases")
+          fi
+
+          if [ "$code" != "200" ] && [ "$code" != "201" ]; then
+            echo "create/fetch release failed: HTTP $code" >> "$log"
+            cat /tmp/release.json >> "$log"
+          else
+            upload=$(jq -r '.upload_url' /tmp/release.json | sed 's/{.*}//')
+            for f in dist/*; do
+              name=$(basename "$f")
+              asset_id=$(jq -r --arg n "$name" '.assets[]? | select(.name == $n) | .id' /tmp/release.json | head -n1)
+              if [ -n "$asset_id" ] && [ "$asset_id" != "null" ]; then
+                dcode=$(http /tmp/delete.json -X DELETE -H "$auth" -H "$accept" "$api/releases/assets/$asset_id")
+                [ "$dcode" = "204" ] || {
+                  echo "delete old $name failed: HTTP $dcode" >> "$log"
+                  cat /tmp/delete.json >> "$log"
+                }
+              fi
+              ucode=$(http /tmp/upload.json -X POST -H "$auth" -H "$accept" \
+                -H 'Content-Type: application/octet-stream' --data-binary "@$f" \
+                "$upload?name=$name&label=")
+              if [ "$ucode" != "201" ]; then
+                echo "upload $name failed: HTTP $ucode" >> "$log"
+                cat /tmp/upload.json >> "$log"
+              fi
+            done
+          fi
+
+          if [ -s "$log" ]; then
+            cat "$log"
+            {
+              echo "### Release failed"
+              echo '```'
+              tail -100 "$log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "published $tag"
