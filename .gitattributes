@@ -1,0 +1,9 @@
+# Keep the repository's text files at LF regardless of the platform's
+# autocrlf setting; Windows scripts keep CRLF so cmd.exe parses them.
+* text=auto eol=lf
+
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+*.png binary
+*.ico binary
