@@ -35,10 +35,11 @@ func (m *model) applyCurlImport(req curlRequest) {
 // collectionExport is the portable JSON document of a collection backup: the
 // folders (as paths) and the saved requests.
 type collectionExport struct {
-	Version     int            `json:"version"`
-	App         string         `json:"app"`
-	Groups      []string       `json:"groups"`
-	Collections []savedRequest `json:"collections"`
+	Version     int                   `json:"version"`
+	App         string                `json:"app"`
+	Groups      []string              `json:"groups"`
+	GroupAuth   map[string]authConfig `json:"groupAuth,omitempty"`
+	Collections []savedRequest        `json:"collections"`
 }
 
 // exportCollectionsJSON builds the portable document for the folders and the
@@ -48,6 +49,7 @@ func (m *model) exportCollectionsJSON() []byte {
 		Version:     1,
 		App:         "apitool",
 		Groups:      m.groupNames(),
+		GroupAuth:   m.groupAuth,
 		Collections: append([]savedRequest(nil), m.collections...),
 	}
 	b, _ := json.MarshalIndent(doc, "", "  ")
@@ -77,6 +79,14 @@ func (m *model) importCollectionsJSON(data []byte) (int, int, int, error) {
 			m.groups = append(m.groups, g)
 			newGroups++
 		}
+	}
+	for _, g := range sortedKeys(doc.GroupAuth) {
+		if !existing[g] {
+			existing[g] = true
+			m.groups = append(m.groups, g)
+			newGroups++
+		}
+		m.setGroupAuth(g, doc.GroupAuth[g])
 	}
 	for _, s := range doc.Collections {
 		if s.Group != "" && !existing[s.Group] {
@@ -119,15 +129,24 @@ func (m *model) onFileDrop(ev gfx.FileDropEvent) gfx.EventResult {
 	}
 	for _, path := range ev.Paths {
 		switch strings.ToLower(filepath.Ext(path)) {
-		case ".json":
+		case ".json", ".har", ".yaml", ".yml":
 			data, err := os.ReadFile(path)
 			if err != nil {
 				m.toaster.Show("读取失败", err.Error(), ui.ToastError)
 				continue
 			}
-			// whichever shape parses first wins: Postman's collection and
-			// environment exports are recognized by their shape, our backup
+			fallback := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+			// whichever shape parses first wins: OpenAPI/Swagger, HAR and
+			// Postman exports are recognized by their shape, our backup
 			// requires its own markers
+			if _, oerr := parseOpenAPIFile(data, fallback); oerr == nil {
+				m.importOpenAPIFiles([]string{path})
+				continue
+			}
+			if _, herr := parseHARFile(data, fallback); herr == nil {
+				m.importHARFiles([]string{path})
+				continue
+			}
 			if _, perr := parsePostmanFile(data, filepath.Base(path)); perr == nil {
 				m.importPostmanFiles([]string{path})
 				continue
@@ -136,7 +155,7 @@ func (m *model) onFileDrop(ev gfx.FileDropEvent) gfx.EventResult {
 				m.importCollectionsFromFile(path)
 				continue
 			}
-			m.toaster.Show("无法导入", filepath.Base(path)+" 不是集合备份或 Postman 导出", ui.ToastError)
+			m.toaster.Show("无法导入", filepath.Base(path)+" 不是 OpenAPI、HAR、Postman 或集合备份", ui.ToastError)
 		case ".csv":
 			data, err := os.ReadFile(path)
 			if err != nil {
@@ -151,7 +170,7 @@ func (m *model) onFileDrop(ev gfx.FileDropEvent) gfx.EventResult {
 			m.dataRunFile, m.dataRunCols, m.dataRunRows = filepath.Base(path), cols, rows
 			m.toaster.Show("CSV 已就绪", fmt.Sprintf("%s：%d 行 × %d 列，右键接口选「数据驱动运行…」即可使用", m.dataRunFile, len(rows), len(cols)), ui.ToastSuccess)
 		default:
-			m.toaster.Show("暂不支持", filepath.Base(path)+"：拖入 .json（集合/Postman）或 .csv（数据驱动）", ui.ToastInfo)
+			m.toaster.Show("暂不支持", filepath.Base(path)+"：拖入 .json / .har / .yaml（集合、Postman、OpenAPI、HAR）或 .csv（数据驱动）", ui.ToastInfo)
 		}
 	}
 	return gfx.EventResult{Handled: true, Repaint: true}
@@ -179,7 +198,7 @@ func (m *model) importCollectionsDialog() {
 // entries with their folder tree, environment exports become env sets (same
 // name = overwritten), and the result lands in the store.
 func (m *model) importPostmanFiles(paths []string) {
-	var res pmResult
+	var res importResult
 	imported := 0
 	for _, path := range paths {
 		data, err := os.ReadFile(path)
@@ -192,23 +211,17 @@ func (m *model) importPostmanFiles(paths []string) {
 			m.toaster.Show("导入失败", path+": "+err.Error(), ui.ToastError)
 			continue
 		}
-		res.collections = append(res.collections, part.collections...)
-		for _, g := range part.groups {
-			if !containsString(res.groups, g) {
-				res.groups = append(res.groups, g)
-			}
-		}
-		res.envSets = append(res.envSets, part.envSets...)
+		res.absorb(part)
 		imported++
 	}
 	if imported == 0 {
 		return
 	}
-	added, updated := m.importPostmanResult(res)
+	added, updated := m.importParsedResult(res)
 	m.toaster.Show("导入完成", fmt.Sprintf("%d 个文件：新增 %d、更新 %d、环境 %d", imported, added, updated, len(res.envSets)), ui.ToastSuccess)
 }
 
-// importPostmanResult merges a parsed Postman export into the store: a group
+// importParsedResult merges a parsed Postman export into the store: a group
 // that does not exist is added, an entry with the same name/folder/method/URL
 // updates the one that is there (a re-import never duplicates), and an env
 // set with the same name is overwritten.
@@ -221,11 +234,17 @@ func matchCollection(s savedRequest) func(savedRequest) bool {
 	}
 }
 
-func (m *model) importPostmanResult(res pmResult) (added, updated int) {
+func (m *model) importParsedResult(res importResult) (added, updated int) {
 	for _, g := range res.groups {
 		if !containsString(m.groups, g) {
 			m.groups = append(m.groups, g)
 		}
+	}
+	for g, a := range res.groupAuth {
+		if !containsString(m.groups, g) {
+			m.groups = append(m.groups, g)
+		}
+		m.setGroupAuth(g, a)
 	}
 	for _, s := range res.collections {
 		match := matchCollection(s)
@@ -256,6 +275,94 @@ func (m *model) importPostmanResult(res pmResult) (added, updated int) {
 	m.rebuildCollRows()
 	m.persist()
 	return added, updated
+}
+
+// importHARFiles absorbs browser/proxy HAR captures through the same merge
+// path as Postman exports: same name/folder/method/URL updates in place.
+func (m *model) importHARFiles(paths []string) {
+	var res importResult
+	imported := 0
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			m.toaster.Show("读取失败", path, ui.ToastError)
+			continue
+		}
+		fallback := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		part, err := parseHARFile(data, fallback)
+		if err != nil {
+			m.toaster.Show("导入失败", path+": "+err.Error(), ui.ToastError)
+			continue
+		}
+		res.absorb(part)
+		imported++
+	}
+	if imported == 0 {
+		return
+	}
+	added, updated := m.importParsedResult(res)
+	m.toaster.Show("HAR 导入完成", fmt.Sprintf("%d 个文件：新增 %d、更新 %d", imported, added, updated), ui.ToastSuccess)
+}
+
+// importOpenAPIFiles absorbs OpenAPI/Swagger documents (JSON or YAML) through
+// the same merge path.
+func (m *model) importOpenAPIFiles(paths []string) {
+	var res importResult
+	imported := 0
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			m.toaster.Show("读取失败", path, ui.ToastError)
+			continue
+		}
+		fallback := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		part, err := parseOpenAPIFile(data, fallback)
+		if err != nil {
+			m.toaster.Show("导入失败", path+": "+err.Error(), ui.ToastError)
+			continue
+		}
+		res.absorb(part)
+		imported++
+	}
+	if imported == 0 {
+		return
+	}
+	added, updated := m.importParsedResult(res)
+	m.toaster.Show("OpenAPI 导入完成", fmt.Sprintf("%d 个文件：新增 %d、更新 %d", imported, added, updated), ui.ToastSuccess)
+}
+
+// importHARDialog picks HAR captures.
+func (m *model) importHARDialog() {
+	files, err := app.OpenFiles(app.OpenFileOptions{
+		Title:   "选择 HAR 抓包文件",
+		Filters: []app.FileFilter{{Name: "HAR", Pattern: "*.har;*.json"}},
+	})
+	if err != nil {
+		if !errors.Is(err, app.ErrCanceled) {
+			m.toaster.Show("打开失败", err.Error(), ui.ToastError)
+		}
+		return
+	}
+	if len(files) > 0 {
+		m.importHARFiles(files)
+	}
+}
+
+// importOpenAPIDialog picks OpenAPI/Swagger documents in JSON or YAML.
+func (m *model) importOpenAPIDialog() {
+	files, err := app.OpenFiles(app.OpenFileOptions{
+		Title:   "选择 OpenAPI / Swagger 文件",
+		Filters: []app.FileFilter{{Name: "OpenAPI", Pattern: "*.json;*.yaml;*.yml"}},
+	})
+	if err != nil {
+		if !errors.Is(err, app.ErrCanceled) {
+			m.toaster.Show("打开失败", err.Error(), ui.ToastError)
+		}
+		return
+	}
+	if len(files) > 0 {
+		m.importOpenAPIFiles(files)
+	}
 }
 
 // importPostmanDialog picks Postman exports (collections or environments)
@@ -318,6 +425,36 @@ func (m *model) saveRunReport(kind string) {
 		return
 	}
 	m.toaster.Show("报告已导出", path, ui.ToastSuccess)
+}
+
+// exportPostmanToFile offers a save picker and writes the workspace as a
+// Postman Collection v2.1 document.
+func (m *model) exportPostmanToFile() {
+	body := m.exportPostmanJSON()
+	if body == nil {
+		m.toaster.Show("导出失败", "无法生成 Postman 集合 JSON", ui.ToastError)
+		return
+	}
+	path, err := app.SaveFile(app.SaveFileOptions{
+		Title:            "导出 Postman 集合",
+		SuggestedName:    "apitool-postman-collection.json",
+		DefaultExtension: ".json",
+	})
+	if err != nil {
+		if errors.Is(err, app.ErrCanceled) {
+			return
+		}
+		m.toaster.Show("导出失败", err.Error(), ui.ToastError)
+		return
+	}
+	if path == "" {
+		return
+	}
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		m.toaster.Show("导出失败", err.Error(), ui.ToastError)
+		return
+	}
+	m.toaster.Show("已导出", "Postman 集合已写入 "+path, ui.ToastSuccess)
 }
 
 // exportCollectionsToFile offers a save picker and writes the document there.

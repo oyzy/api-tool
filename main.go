@@ -258,6 +258,7 @@ func (m *model) page(c ui.C) {
 	ui.Toasts(c, &m.toaster)
 	m.saveDialog(c)
 	m.groupDialog(c)
+	m.groupAuthDialog(c)
 	m.envDialog(c)
 	m.confirmDialog(c)
 	m.importDialog(c)

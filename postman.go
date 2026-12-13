@@ -28,14 +28,15 @@ type pmFile struct {
 // auth type (bearer → token, basic → username/password, apikey → key/value/in).
 type pmAuth struct {
 	Type   string `json:"type"`
-	Bearer []pmKV `json:"bearer"`
-	Basic  []pmKV `json:"basic"`
-	APIKey []pmKV `json:"apikey"`
+	Bearer []pmKV `json:"bearer,omitempty"`
+	Basic  []pmKV `json:"basic,omitempty"`
+	APIKey []pmKV `json:"apikey,omitempty"`
+	OAuth2 []pmKV `json:"oauth2,omitempty"`
 }
 
 // valueOf picks one param's value by key.
 func (a *pmAuth) valueOf(key string) string {
-	for _, list := range [][]pmKV{a.Bearer, a.Basic, a.APIKey} {
+	for _, list := range [][]pmKV{a.Bearer, a.Basic, a.APIKey, a.OAuth2} {
 		for _, kv := range list {
 			if kv.Key == key {
 				return kv.Value
@@ -49,6 +50,7 @@ type pmItem struct {
 	Name    string     `json:"name"`
 	Item    []pmItem   `json:"item"`    // a folder's children
 	Request *pmRequest `json:"request"` // nil for folders
+	Auth    *pmAuth    `json:"auth"`    // folder-level auth, inherited by its requests
 }
 
 type pmRequest struct {
@@ -79,9 +81,9 @@ type pmBody struct {
 type pmKV struct {
 	Key      string `json:"key"`
 	Value    string `json:"value"`
-	Type     string `json:"type"`
-	Disabled bool   `json:"disabled"`
-	Enabled  *bool  `json:"enabled"` // environment exports carry enabled, headers carry disabled
+	Type     string `json:"type,omitempty"`
+	Disabled bool   `json:"disabled,omitempty"`
+	Enabled  *bool  `json:"enabled,omitempty"` // environment exports carry enabled, headers carry disabled
 }
 
 // pmEnvValue is one value of a Postman environment export: the shape our
@@ -93,22 +95,41 @@ type pmEnvValue struct {
 	Enabled bool   `json:"enabled"`
 }
 
-// pmResult is one parsed export: everything the store needs to absorb it.
-type pmResult struct {
+// importResult is one parsed export: everything the store needs to absorb it.
+type importResult struct {
 	collections []savedRequest
 	groups      []string
+	groupAuth   map[string]authConfig // folder auth imported from Postman folders
 	envSets     []envSet
+}
+
+// absorb merges a parsed file into the combined import, deduplicating folders
+// and letting a later file's folder auth win.
+func (r *importResult) absorb(part importResult) {
+	r.collections = append(r.collections, part.collections...)
+	for _, g := range part.groups {
+		if !containsString(r.groups, g) {
+			r.groups = append(r.groups, g)
+		}
+	}
+	for g, a := range part.groupAuth {
+		if r.groupAuth == nil {
+			r.groupAuth = map[string]authConfig{}
+		}
+		r.groupAuth[g] = a
+	}
+	r.envSets = append(r.envSets, part.envSets...)
 }
 
 // parsePostmanFile detects the export kind and maps it into the store's
 // shapes. Folder names cannot carry our "/" path separator, so they are
 // flattened to "-".
-func parsePostmanFile(data []byte, fallbackName string) (pmResult, error) {
+func parsePostmanFile(data []byte, fallbackName string) (importResult, error) {
 	var f pmFile
 	if err := json.Unmarshal(data, &f); err != nil {
-		return pmResult{}, fmt.Errorf("不是有效的 JSON: %w", err)
+		return importResult{}, fmt.Errorf("不是有效的 JSON: %w", err)
 	}
-	var res pmResult
+	var res importResult
 	switch {
 	case len(f.Item) > 0 || f.Info.Name != "":
 		// a collection export
@@ -116,7 +137,7 @@ func parsePostmanFile(data []byte, fallbackName string) (pmResult, error) {
 		if name == "" {
 			name = fallbackName
 		}
-		walkPMItemsAuth(f.Item, "", f.Auth, &res)
+		walkPMItemsAuth(f.Item, "", f.Auth, false, &res)
 		if len(f.Variable) > 0 {
 			res.envSets = append(res.envSets, envSet{Name: name, Vars: pmVarsToKV(f.Variable)})
 		}
@@ -128,20 +149,22 @@ func parsePostmanFile(data []byte, fallbackName string) (pmResult, error) {
 		}
 		res.envSets = append(res.envSets, envSet{Name: envName, Vars: pmVarsToKV(f.Values)})
 	default:
-		return pmResult{}, fmt.Errorf("无法识别的 Postman 文件（既不是集合也不是环境）")
+		return importResult{}, fmt.Errorf("无法识别的 Postman 文件（既不是集合也不是环境）")
 	}
 	return res, nil
 }
 
 // walkPMItems maps Postman items: requests become collection entries, folders
 // become nested group paths.
-func walkPMItems(items []pmItem, group string, res *pmResult) {
-	walkPMItemsAuth(items, group, nil, res)
+func walkPMItems(items []pmItem, group string, res *importResult) {
+	walkPMItemsAuth(items, group, nil, false, res)
 }
 
-// walkPMItemsAuth carries the collection-level auth down so requests without
-// their own auth inherit it (Postman's rule; request-level noauth disables it).
-func walkPMItemsAuth(items []pmItem, group string, inherited *pmAuth, res *pmResult) {
+// walkPMItemsAuth carries auth down Postman's tree: collection-level auth is
+// copied into each request (as before), while folder-level auth is stored on
+// the folder and left to our own inheritance, so editing the folder still
+// reaches its members. Request-level noauth becomes our "none" stop.
+func walkPMItemsAuth(items []pmItem, group string, inherited *pmAuth, folderAuth bool, res *importResult) {
 	for _, it := range items {
 		if it.Request == nil { // a folder
 			folder := sanitizePMGroup(it.Name)
@@ -152,19 +175,34 @@ func walkPMItemsAuth(items []pmItem, group string, inherited *pmAuth, res *pmRes
 			if !containsString(res.groups, path) {
 				res.groups = append(res.groups, path)
 			}
-			walkPMItemsAuth(it.Item, path, inherited, res)
+			nextFolderAuth := folderAuth
+			if it.Auth != nil {
+				nextFolderAuth = true
+				if a := pmAuthToConfig(it.Auth); a.Type != "" {
+					if res.groupAuth == nil {
+						res.groupAuth = map[string]authConfig{}
+					}
+					res.groupAuth[path] = a
+				}
+			}
+			walkPMItemsAuth(it.Item, path, inherited, nextFolderAuth, res)
 			continue
 		}
 		req := it.Request
-		auth := inherited
-		if req.Auth != nil {
-			auth = req.Auth
+		var auth authConfig
+		switch {
+		case req.Auth != nil:
+			auth = pmAuthToConfig(req.Auth)
+		case folderAuth:
+			// empty: the folder's auth applies at send time
+		default:
+			auth = pmAuthToConfig(inherited)
 		}
 		s := savedRequest{
 			Name:   it.Name,
 			Group:  group,
 			Method: req.Method,
-			Auth:   pmAuthToConfig(auth),
+			Auth:   auth,
 		}
 		if s.Method == "" {
 			s.Method = "GET"
@@ -191,7 +229,7 @@ func walkPMItemsAuth(items []pmItem, group string, inherited *pmAuth, res *pmRes
 					if f.Type == "file" {
 						continue // no local path survives an export
 					}
-					s.FormFields = append(s.FormFields, formField{Key: f.Key, Value: f.Value, Enabled: !f.Disabled})
+					s.FormFields = append(s.FormFields, formField{Key: f.Key, Value: f.Value, Disabled: f.Disabled})
 				}
 			case "urlencoded":
 				s.BodyType = "form"
@@ -222,6 +260,8 @@ func pmAuthToConfig(a *pmAuth) authConfig {
 		return authConfig{}
 	}
 	switch strings.ToLower(a.Type) {
+	case "noauth":
+		return authConfig{Type: "none"}
 	case "bearer":
 		return authConfig{Type: "bearer", Token: a.valueOf("token")}
 	case "basic":
@@ -231,6 +271,27 @@ func pmAuthToConfig(a *pmAuth) authConfig {
 			return authConfig{} // our apikey lives in a header only
 		}
 		return authConfig{Type: "apikey", Key: a.valueOf("key"), Value: a.valueOf("value")}
+	case "oauth2":
+		grant := strings.ToLower(strings.TrimSpace(a.valueOf("grant_type")))
+		if grant == "implicit" {
+			grant = "authorization_code"
+		}
+		return authConfig{
+			Type:              "oauth2",
+			OAuthGrant:        grant,
+			OAuthAuthURL:      a.valueOf("authUrl"),
+			OAuthTokenURL:     a.valueOf("accessTokenUrl"),
+			OAuthClientID:     a.valueOf("clientId"),
+			OAuthClientSecret: a.valueOf("clientSecret"),
+			OAuthScope:        a.valueOf("scope"),
+			OAuthUser:         a.valueOf("username"),
+			OAuthPass:         a.valueOf("password"),
+		}
+	}
+	// A declared kind we cannot send (digest, hawk, …) must not silently fall
+	// back to an inherited one: it becomes an explicit no-auth stop.
+	if strings.TrimSpace(a.Type) != "" {
+		return authConfig{Type: "none"}
 	}
 	return authConfig{}
 }
@@ -253,9 +314,23 @@ func pmURLParts(raw json.RawMessage) (string, []kv) {
 		return strings.TrimSpace(string(raw)), nil
 	}
 	clean := obj.Raw
-	var params []kv
 	if u, err := url.Parse(obj.Raw); err == nil && u.RawQuery != "" {
 		clean = u.Scheme + "://" + u.Host + u.Path
+	}
+	// An object URL carries its query rows, including disabled ones; prefer
+	// them to re-parsing the raw string, which only ever holds enabled pairs.
+	if len(obj.Query) > 0 {
+		var params []kv
+		for _, q := range obj.Query {
+			if q.Key == "" {
+				continue
+			}
+			params = append(params, kv{Key: q.Key, Value: q.Value, Disabled: q.Disabled})
+		}
+		return clean, params
+	}
+	var params []kv
+	if u, err := url.Parse(obj.Raw); err == nil && u.RawQuery != "" {
 		for _, pair := range strings.Split(u.RawQuery, "&") {
 			k, v, _ := strings.Cut(pair, "=")
 			if k == "" {

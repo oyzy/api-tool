@@ -706,6 +706,73 @@ func (m *model) groupDialog(c ui.C) {
 	})
 }
 
+// groupAuthDialog edits the folder's auth: the editing copy is committed only
+// by 保存, so 取消 (or the modal's close) leaves the stored auth alone.
+func (m *model) groupAuthDialog(c ui.C) {
+	ui.Modal(c, &m.groupAuthOpen, "分组鉴权 · "+m.groupAuthPath, func() {
+		a := &m.groupAuthDraft
+		ui.Column(c).Gap(10).Children(func() {
+			ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+				ui.Text(c, "类型").Muted().FontSize(12)
+				ui.Choice(c, &a.Type, groupAuthTypes, groupAuthTypeLabel)
+				ui.Text(c, "分组成员在“认证”页保持 无 时继承这里，自己的选择优先。").Muted().FontSize(12).Grow(1).Ellipsis()
+			})
+			switch a.Type {
+			case "basic":
+				ui.Row(c).Gap(8).Children(func() {
+					ui.TextField(c, &a.Username, "用户名", "username").Grow(1)
+					ui.TextField(c, &a.Password, "密码", "••••••").Grow(1).Secure()
+				})
+			case "bearer":
+				ui.TextField(c, &a.Token, "Token", "粘贴访问令牌，可用 {{变量}}").Secure()
+			case "apikey":
+				ui.Row(c).Gap(8).Children(func() {
+					ui.TextField(c, &a.Key, "头名", "X-API-Key").Width(220)
+					ui.TextField(c, &a.Value, "值", "").Grow(1).Secure()
+				})
+			case "oauth2":
+				grant := normalizeOAuthGrant(a.OAuthGrant)
+				ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+					ui.Text(c, "授权方式").Muted().FontSize(12)
+					ui.Choice(c, &a.OAuthGrant, oauthGrants, oauthGrantLabel)
+					ui.Choice(c, &a.OAuthAuthStyle, oauthAuthStyles, oauthAuthStyleLabel)
+					ui.TextField(c, &a.OAuthClientID, "Client ID", "client id").Grow(1)
+					ui.TextField(c, &a.OAuthClientSecret, "Client Secret", "secret").Grow(1).Secure()
+				})
+				ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+					if grant == "authorization_code" {
+						ui.TextField(c, &a.OAuthAuthURL, "授权地址", "https://example.com/oauth/authorize").Grow(1)
+					}
+					ui.TextField(c, &a.OAuthTokenURL, "Token URL", "https://example.com/oauth/token").Grow(1)
+				})
+				ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+					ui.TextField(c, &a.OAuthScope, "Scope", "read write").Grow(1)
+					if grant == "authorization_code" {
+						ui.TextField(c, &a.OAuthRedirect, "回调地址", "留空自动使用本机随机端口").Width(300)
+					}
+					if grant == "password" {
+						ui.TextField(c, &a.OAuthUser, "用户名", "username").Width(180)
+						ui.TextField(c, &a.OAuthPass, "密码", "").Width(180).Secure()
+					}
+				})
+			case "none":
+				ui.Text(c, "不发送认证头；该分组会阻断上级分组与集合的鉴权，成员仍可自行选择认证。").Muted().FontSize(12)
+			default:
+				ui.Text(c, "未设置自己的鉴权：成员沿用上级分组，直到某个分组或请求给出配置。").Muted().FontSize(12)
+			}
+		})
+	}, func() {
+		ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
+			if ui.Button(c, "取消").Outline().Clicked() {
+				m.groupAuthOpen = false
+			}
+			if ui.Button(c, "保存").Clicked() {
+				m.confirmGroupAuthDialog()
+			}
+		})
+	})
+}
+
 // envDialog renames the environment set the dialog was opened for.
 func (m *model) envDialog(c ui.C) {
 	ui.Modal(c, &m.envOpen, "重命名环境", func() {

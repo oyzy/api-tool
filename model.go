@@ -30,8 +30,11 @@ type model struct {
 	histFailOnly  bool // 只看失败：只显示状态码 4xx/5xx 的条目
 
 	// collection groups: named folders in order, their members reference them
-	// by name; collRows is the flattened rows the tree shows
+	// by name; groupAuth holds a folder's own auth (its requests inherit it
+	// unless they choose their own); collRows is the flattened rows the tree
+	// shows
 	groups    []string
+	groupAuth map[string]authConfig
 	collapsed map[string]bool
 	collRows  []collRow
 	collTree  ui.TreeState
@@ -75,11 +78,19 @@ type model struct {
 	groupRename string
 	groupParent string
 
+	// folder auth dialog: the folder being edited and the editing copy of its
+	// auth config (取消 leaves the stored one alone)
+	groupAuthOpen  bool
+	groupAuthPath  string
+	groupAuthDraft authConfig
+
 	// clear-history confirmation
 	confirmOpen bool
 
-	// import menu (cURL 命令 / 集合 JSON 文件) and the cURL import dialog
+	// import/export menus (cURL, 集合 JSON, Postman, OpenAPI, HAR) and the
+	// cURL import dialog
 	importMenuOpen bool
+	exportMenuOpen bool
 	importOpen     bool
 	importText     string
 
@@ -373,6 +384,10 @@ func (m *model) applyStore(data storeData) {
 		m.activeEnvName = m.envSets[0].Name
 	}
 	m.groups = data.Groups // empty folders live only here: they have no members to derive them from
+	m.groupAuth = data.GroupAuth
+	if m.groupAuth == nil {
+		m.groupAuth = map[string]authConfig{}
+	}
 	m.mockRules = data.MockRules
 	m.mockPort = data.MockPort
 	// the layout the last session ended on: the sidebar's page and both

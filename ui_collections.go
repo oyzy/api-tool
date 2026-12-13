@@ -51,9 +51,18 @@ func (m *model) collectionList(c ui.C, theme *ui.Theme) {
 			m.importMenuOpen = true
 		}
 		m.importMenu(c, importBtn)
-		if ui.Button(c, "导出集合").Small().Ghost().Icon(icoUpload).IconOnly().Tooltip("导出集合到 JSON 文件").Clicked() {
-			m.c.After(func() { m.exportCollectionsToFile() })
+		exportBtn := ui.Button(c, "导出集合").Small().Ghost().Icon(icoUpload).IconOnly().Tooltip("导出集合")
+		if exportBtn.Clicked() {
+			m.exportMenuOpen = true
 		}
+		ui.Menu(c, exportBtn, &m.exportMenuOpen, func(menu *ui.MenuItems) {
+			if menu.Item("ApiTool 集合 JSON…").Clicked() {
+				m.c.After(func() { m.exportCollectionsToFile() })
+			}
+			if menu.Item("Postman 集合 v2.1…").Clicked() {
+				m.c.After(func() { m.exportPostmanToFile() })
+			}
+		})
 		if ui.Button(c, "新建分组").Small().Ghost().Icon(icoPlus).IconOnly().Tooltip("新建分组").Clicked() {
 			m.openNewGroupDialog("")
 		}
@@ -311,6 +320,7 @@ func (m *model) moveFolderTo(folder, parent string) {
 			m.collections[i].Group = newPath + strings.TrimPrefix(s.Group, folder)
 		}
 	}
+	m.remapGroupAuth(folder, newPath)
 	// the block lands right after the new parent's own subtree
 	at := len(kept)
 	if p := m.groupIndex(parent); p >= 0 {
@@ -452,6 +462,9 @@ func (m *model) groupMenuItems(menu *ui.MenuItems, name string) {
 	if menu.Item("新建子分组").Icon(icoFolder).Clicked() {
 		m.c.After(func() { m.openNewGroupDialog(name) })
 	}
+	if menu.Item("分组鉴权…").Icon(icoLock).Clicked() {
+		m.c.After(func() { m.openGroupAuthDialog(name) })
+	}
 	if menu.Item("运行分组").Icon(icoPlay).Clicked() {
 		var members []int
 		for i, s := range m.collections {
@@ -554,6 +567,7 @@ func (m *model) confirmGroupDialog() {
 				m.collections[i].Group = path + strings.TrimPrefix(s.Group, m.groupRename)
 			}
 		}
+		m.remapGroupAuth(m.groupRename, path)
 		if m.collapsed[m.groupRename] {
 			delete(m.collapsed, m.groupRename)
 			m.collapsed[path] = true
@@ -586,6 +600,7 @@ func (m *model) deleteGroup(path string) {
 			m.collections[j].Group = fallback
 		}
 	}
+	m.dropGroupAuth(path)
 	delete(m.collapsed, path)
 	for c := range m.collapsed {
 		if strings.HasPrefix(c, path+"/") {

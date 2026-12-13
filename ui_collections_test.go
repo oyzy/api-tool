@@ -420,8 +420,8 @@ func TestPostmanImport(t *testing.T) {
 	m.importPostmanFiles(nil) // a no-op must not panic
 	m.collections = nil
 	m.groups = nil
-	m.importPostmanResult(res)
-	m.importPostmanResult(envRes)
+	m.importParsedResult(res)
+	m.importParsedResult(envRes)
 	if len(m.collections) != 2 || len(m.groups) != 1 {
 		t.Fatalf("after merge: collections = %d groups = %d", len(m.collections), len(m.groups))
 	}
@@ -522,8 +522,8 @@ func TestPostmanAuth(t *testing.T) {
 	if res.collections[1].Auth.Type != "bearer" || res.collections[1].Auth.Token != "req-tok" {
 		t.Fatalf("request auth = %+v, want the request's own bearer", res.collections[1].Auth)
 	}
-	if res.collections[2].Auth.Type != "" {
-		t.Fatalf("noauth = %+v, want 无", res.collections[2].Auth)
+	if res.collections[2].Auth.Type != "none" {
+		t.Fatalf("noauth = %+v, want explicit none", res.collections[2].Auth)
 	}
 	if res.collections[3].Auth.Type != "apikey" || res.collections[3].Auth.Key != "X-API-Key" {
 		t.Fatalf("apikey auth = %+v", res.collections[3].Auth)
@@ -537,5 +537,8 @@ func TestPostmanAuth(t *testing.T) {
 	o := m.toOutgoing(m.collections[1], true, nil)
 	if o.Headers[0].Key != "Authorization" || o.Headers[0].Value != "Bearer req-tok" {
 		t.Fatalf("runner headers = %+v, want the imported bearer first", o.Headers)
+	}
+	if off := m.toOutgoing(m.collections[2], true, nil); len(off.Headers) != 0 {
+		t.Fatalf("noauth headers = %+v, want none", off.Headers)
 	}
 }

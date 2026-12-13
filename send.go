@@ -20,7 +20,9 @@ const (
 // buildOutgoing snapshots the current request for a send or code generation.
 func (m *model) buildOutgoing() *outgoing {
 	envs := append([]kv(nil), m.activeEnvs()...)
-	headers := authHeaders(m.t().auth, envs) // the auth panel's headers, before the user's own
+	// the panel's own choice wins; 无 inherits the entry's folder auth
+	auth := m.requestAuth(m.t().auth, m.activeGroup())
+	headers := authHeaders(auth, envs) // the auth panel's headers, before the user's own
 	headers = append(headers, append([]kv(nil), m.t().headers...)...)
 	bodyType, body := m.t().bodyType, m.t().body
 	if bodyType == "graphql" {
@@ -44,7 +46,7 @@ func (m *model) buildOutgoing() *outgoing {
 		TLSCACert:       m.tlsCACert,
 		ProxyMode:       m.proxyMode,
 		ProxyURL:        m.proxyURL,
-		OAuth:           oauthSettingsOf(m.t().auth, envs),
+		OAuth:           oauthSettingsOf(auth, envs),
 	}
 }
 
@@ -61,6 +63,9 @@ func (m *model) send() {
 
 	m.historySeq++
 	entry := m.t().toSaved(m.t().method + " " + m.t().url)
+	// the history entry records the auth actually sent, so replaying it later
+	// does not depend on the folder it came from
+	entry.Auth = m.requestAuth(m.t().auth, m.activeGroup())
 	entry.ID = m.historySeq
 	entry.Time = time.Now().Format("2006-01-02 15:04:05")
 	m.history = append([]savedRequest{entry}, m.history...)
@@ -222,7 +227,8 @@ func (m *model) applyResult(i int, r httpResult, err error) {
 }
 
 func (m *model) toOutgoing(s savedRequest, follow bool, envs []kv) *outgoing {
-	headers := authHeaders(s.Auth, envs) // the auth panel's headers, before the user's own
+	auth := m.requestAuth(s.Auth, s.Group) // its own auth, or the folder's
+	headers := authHeaders(auth, envs)     // the auth panel's headers, before the user's own
 	headers = append(headers, append([]kv(nil), s.Headers...)...)
 	return &outgoing{
 		Method:          s.Method,
@@ -240,6 +246,6 @@ func (m *model) toOutgoing(s savedRequest, follow bool, envs []kv) *outgoing {
 		TLSCACert:       m.tlsCACert,
 		ProxyMode:       m.proxyMode,
 		ProxyURL:        m.proxyURL,
-		OAuth:           oauthSettingsOf(s.Auth, envs),
+		OAuth:           oauthSettingsOf(auth, envs),
 	}
 }

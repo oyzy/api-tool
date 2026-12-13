@@ -63,6 +63,12 @@ func (m *model) importMenu(c ui.C, anchor ui.Box) {
 		if menu.Item("Postman 文件…").Clicked() {
 			m.c.After(func() { m.importPostmanDialog() })
 		}
+		if menu.Item("OpenAPI / Swagger 文件…").Clicked() {
+			m.c.After(func() { m.importOpenAPIDialog() })
+		}
+		if menu.Item("HAR 抓包文件…").Clicked() {
+			m.c.After(func() { m.importHARDialog() })
+		}
 	})
 }
 

@@ -441,6 +441,8 @@ func authTypeLabel(t string) string {
 	switch t {
 	case "":
 		return "无"
+	case "none":
+		return "显式无鉴权"
 	case "basic":
 		return "Basic"
 	case "bearer":
@@ -468,8 +470,20 @@ func authHint(a authConfig) string {
 		return "发送一个自定义请求头"
 	case "oauth2":
 		return "自动获取 Access Token 并附带 Authorization: Bearer"
+	case "none":
+		return "不发送认证头，并覆盖所在分组及上级分组的鉴权"
 	}
 	return ""
+}
+
+// authChoices offers 显式无鉴权 only when there is a folder auth to override
+// (or when the current choice already is one), keeping the usual list short.
+func (m *model) authChoices(t *tabState) []string {
+	inherited := m.groupAuthFor(m.activeGroup())
+	if t.auth.Type == "none" || (inherited.Type != "" && inherited.Type != "none") {
+		return append(append([]string(nil), authTypes...), "none")
+	}
+	return authTypes
 }
 
 // authPanel declares the request's authorization: a kind and the fields it
@@ -480,7 +494,7 @@ func (m *model) authPanel(c ui.C, theme *ui.Theme) {
 	ui.Column(c).Grow(1).Clip().Border(1, theme.Border).Radius(theme.Metrics.RadiusSurface).Background(theme.Card).Children(func() {
 		ui.Row(c).PadX(10).PadY(7).Gap(12).Items(ui.Center).Background(theme.Muted).Children(func() {
 			ui.Text(c, "类型").Muted().FontSize(12)
-			ui.Choice(c, &t.auth.Type, authTypes, authTypeLabel)
+			ui.Choice(c, &t.auth.Type, m.authChoices(t), authTypeLabel)
 			if t.auth.Type == "oauth2" {
 				m.oauthHeader(c, t)
 			} else {
@@ -507,7 +521,12 @@ func (m *model) authPanel(c ui.C, theme *ui.Theme) {
 			case "oauth2":
 				m.oauthPanel(c, t)
 			case "":
-				emptyState(c, theme, icoLock, "无需认证", "选择 Basic、Bearer、API Key 或 OAuth 2.0，请求头会自动生成")
+				if inherited := m.groupAuthFor(m.activeGroup()); inherited.Type != "" && inherited.Type != "none" {
+					emptyState(c, theme, icoLock, "继承分组鉴权",
+						"发送时使用 "+m.activeGroup()+" 的 "+authTypeLabel(inherited.Type)+" 鉴权；选择 显式无鉴权 可关闭")
+				} else {
+					emptyState(c, theme, icoLock, "无需认证", "选择 Basic、Bearer、API Key 或 OAuth 2.0，请求头会自动生成")
+				}
 			}
 			if t.auth.Type != "" {
 				ui.Text(c, "认证不影响下方请求头表；同名头以请求头表为准。").Muted().FontSize(12)
