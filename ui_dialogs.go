@@ -53,9 +53,9 @@ func (m *model) dataRunDialog(c ui.C) {
 	ui.Modal(c, &m.dataRunOpen, "数据驱动运行", func() {
 		ui.Column(c).Gap(10).Children(func() {
 			ui.Text(c, m.dataRunFile).Mono().FontSize(13)
-			ui.Text(c, fmt.Sprintf("共 %d 行数据，集合将运行 %d × %d = %d 次。",
-				len(m.dataRunRows), len(m.dataRunIndices), len(m.dataRunRows),
-				len(m.dataRunIndices)*len(m.dataRunRows))).FontSize(13)
+			ui.Text(c, fmt.Sprintf("共 %d 行数据 × %d 个请求 × %d 轮迭代 = %d 次请求。",
+				len(m.dataRunRows), len(m.dataRunIndices), m.runIterationCount(),
+				len(m.dataRunIndices)*len(m.dataRunRows)*m.runIterationCount())).FontSize(13)
 			ui.Row(c).Gap(6).Items(ui.Center).Children(func() {
 				ui.Text(c, "列").Muted().FontSize(12)
 				ui.Text(c, strings.Join(m.dataRunCols, " · ")).FontSize(12).Grow(1).Ellipsis()
@@ -73,6 +73,73 @@ func (m *model) dataRunDialog(c ui.C) {
 			if ui.Button(c, "运行").Clicked() {
 				m.dataRunOpen = false
 				m.startDataRun(m.dataRunIndices, m.dataRunFile, m.dataRunCols, m.dataRunRows)
+			}
+		})
+	})
+}
+
+// openRunSettings fills the runner dialog's drafts from the live values.
+func (m *model) openRunSettings() {
+	m.runIterText = strconv.Itoa(m.runIterationCount())
+	m.runDelayText = strconv.Itoa(m.runDelayMs)
+	m.runRetryText = strconv.Itoa(m.runRetries)
+	m.runSettingsOpen = true
+}
+
+// runSettingsDialog edits the collection runner's global behaviour: how many
+// passes, the pause between requests, retry count and stop-on-failure. It
+// applies to both plain and data-driven runs.
+func (m *model) runSettingsDialog(c ui.C) {
+	ui.Modal(c, &m.runSettingsOpen, "运行设置", func() {
+		ui.Column(c).Gap(10).Children(func() {
+			ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+				ui.Text(c, "迭代次数").Muted()
+				ui.TextField(c, &m.runIterText, "迭代次数", "1").Width(100)
+				ui.Text(c, "1～100，每轮依次跑完所选请求").Muted().FontSize(12)
+			})
+			ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+				ui.Text(c, "请求间隔").Muted()
+				ui.TextField(c, &m.runDelayText, "间隔毫秒", "0").Width(100)
+				ui.Text(c, "毫秒，0 表示不等待；重试前也会等待").Muted().FontSize(12)
+			})
+			ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+				ui.Text(c, "失败重试").Muted()
+				ui.TextField(c, &m.runRetryText, "重试次数", "0").Width(100)
+				ui.Text(c, "0～10 次，仅记录最后一次结果").Muted().FontSize(12)
+			})
+			ui.Checkbox(c, &m.runStopOnFail, "失败即停")
+			ui.Text(c, "“失败”指网络错误、5xx 响应或断言未通过；4xx 交给断言判断。开了失败即停也会先把重试用尽。").Muted().FontSize(12)
+		})
+	}, func() {
+		ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
+			if ui.Button(c, "取消").Outline().Clicked() {
+				m.runSettingsOpen = false
+			}
+			if ui.Button(c, "保存").Clicked() {
+				iters, ok := parseSettingInt(m.runIterText, 0, 100)
+				if !ok {
+					m.toaster.Show("运行设置无效", "迭代次数应为 1～100", ui.ToastError)
+					return
+				}
+				delay, ok := parseSettingInt(m.runDelayText, 0, 60000)
+				if !ok {
+					m.toaster.Show("运行设置无效", "请求间隔应为 0～60000 毫秒", ui.ToastError)
+					return
+				}
+				retries, ok := parseSettingInt(m.runRetryText, 0, 10)
+				if !ok {
+					m.toaster.Show("运行设置无效", "失败重试应为 0～10 次", ui.ToastError)
+					return
+				}
+				if iters == 0 {
+					iters = 1
+				}
+				m.runIterations = iters
+				m.runDelayMs = delay
+				m.runRetries = retries
+				m.runSettingsOpen = false
+				m.persist()
+				m.toaster.Show("运行设置已保存", fmt.Sprintf("迭代 %d 轮 · 间隔 %d ms · 重试 %d 次", iters, delay, retries), ui.ToastSuccess)
 			}
 		})
 	})

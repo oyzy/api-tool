@@ -100,6 +100,25 @@ func (m *model) page(c ui.C) {
 			m.advanceRun(r, err)
 		}
 	}
+	// The OAuth2 authorization-code flow: the browser and loopback listener
+	// live in an effect, so the window keeps painting while it waits.
+	if m.oauthFlowKey != nil {
+		ui.Effect(c, m.oauthFlow, *m.oauthFlowKey)
+		if res, err, ok := m.oauthFlow.Take(); ok {
+			m.oauthFlowKey = nil
+			m.oauthBusy = false
+			if err != nil {
+				m.toaster.Show("OAuth2 授权失败", err.Error(), ui.ToastError)
+			} else {
+				msg := "Access Token 已缓存，后续请求会自动使用"
+				if !res.ExpiresAt.IsZero() {
+					msg = "有效期至 " + res.ExpiresAt.Format("15:04:05") + "，过期后自动刷新"
+				}
+				m.toaster.Show("OAuth2 授权成功", msg, ui.ToastSuccess)
+			}
+			m.invalidate()
+		}
+	}
 	// The update check: seq 0 is the startup check, every 检查更新 click bumps
 	// the key. A startup check stays quiet unless there IS an update; a manual
 	// one always reports.
@@ -186,6 +205,9 @@ func (m *model) page(c ui.C) {
 					if menu.Item("历史设置…").Clicked() {
 						c.After(func() { m.openHistorySettings() })
 					}
+					if menu.Item("运行设置…").Clicked() {
+						c.After(func() { m.openRunSettings() })
+					}
 					if menu.Item("Cookie 管理…").Clicked() {
 						c.After(func() { m.cookiesOpen = true })
 					}
@@ -250,6 +272,7 @@ func (m *model) page(c ui.C) {
 	m.historySettingsDialog(c)
 	m.cookiesDialog(c)
 	m.dataRunDialog(c)
+	m.runSettingsDialog(c)
 	m.mockDialog(c)
 	m.batchCloseDialog(c)
 }

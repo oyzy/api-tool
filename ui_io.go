@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
@@ -285,6 +286,38 @@ func (m *model) importCollectionsFromFile(path string) {
 		return
 	}
 	m.toaster.Show("已导入", fmt.Sprintf("新增 %d · 更新 %d · 分组 %d", added, updated, newGroups), ui.ToastSuccess)
+}
+
+// saveRunReport offers a save picker and writes the finished run as JUnit XML
+// or a standalone HTML page.
+func (m *model) saveRunReport(kind string) {
+	now := time.Now()
+	name, ext, body := "run-report.xml", ".xml", runReportJUnit(m.runResults, now)
+	title := "导出 JUnit 报告"
+	if kind == "html" {
+		name, ext, body = "run-report.html", ".html", runReportHTML(m.runResults, now)
+		title = "导出 HTML 报告"
+	}
+	path, err := app.SaveFile(app.SaveFileOptions{
+		Title:            title,
+		SuggestedName:    name,
+		DefaultExtension: ext,
+	})
+	if err != nil {
+		if errors.Is(err, app.ErrCanceled) {
+			return
+		}
+		m.toaster.Show("导出失败", err.Error(), ui.ToastError)
+		return
+	}
+	if path == "" {
+		return
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		m.toaster.Show("导出失败", err.Error(), ui.ToastError)
+		return
+	}
+	m.toaster.Show("报告已导出", path, ui.ToastSuccess)
 }
 
 // exportCollectionsToFile offers a save picker and writes the document there.

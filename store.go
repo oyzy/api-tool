@@ -17,12 +17,25 @@ type envSet struct {
 // synthesized at send time (authHeaders), so the user's own header rows stay
 // clean. Type "" is 无 — legacy files load as none.
 type authConfig struct {
-	Type     string // "" | "basic" | "bearer" | "apikey"
+	Type     string // "" | "basic" | "bearer" | "apikey" | "oauth2"
 	Username string
 	Password string
 	Token    string
 	Key      string // api key: the header name
 	Value    string // api key: the value
+
+	// OAuth 2.0: the token is fetched at send time (or by 获取 Token for the
+	// authorization-code flow) and cached in memory only.
+	OAuthGrant        string // "client_credentials" | "password" | "authorization_code"
+	OAuthAuthURL      string // authorization endpoint (authorization_code)
+	OAuthTokenURL     string // token endpoint
+	OAuthRedirect     string // optional fixed loopback callback
+	OAuthClientID     string
+	OAuthClientSecret string
+	OAuthAuthStyle    string // "body" (default) | "basic": where the client credentials go
+	OAuthScope        string
+	OAuthUser         string // password grant username
+	OAuthPass         string // password grant password
 }
 
 // savedRequest is one saved collection item or one history entry. Group names
@@ -148,6 +161,10 @@ type storeData struct {
 	SplitSide          int            `json:"splitSide"`          // the sidebar pane's width, in pixels
 	SplitMain          int            `json:"splitMain"`          // the editor/response split's position
 	FollowSystem       bool           `json:"followSystem"`       // the theme follows the system light/dark
+	RunIterations      int            `json:"runIterations"`      // passes over the selection; 0 = 1
+	RunDelayMs         int            `json:"runDelayMs"`         // pause between runner steps, in milliseconds
+	RunRetries         int            `json:"runRetries"`         // retries of a failed runner step; 0 = none
+	RunStopOnFail      bool           `json:"runStopOnFail"`      // stop the run at the first failed step
 }
 
 // mockRule is one canned endpoint the built-in mock server serves: a request
@@ -348,5 +365,9 @@ func (m *model) persist() {
 		SplitSide:          int(m.splitSide.Pos),
 		SplitMain:          int(m.split.Pos),
 		FollowSystem:       m.followSystem,
+		RunIterations:      m.runIterations,
+		RunDelayMs:         m.runDelayMs,
+		RunRetries:         m.runRetries,
+		RunStopOnFail:      m.runStopOnFail,
 	})
 }

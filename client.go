@@ -77,6 +77,13 @@ type outgoing struct {
 	TLSCACert     string
 	ProxyMode     string // "" / "auto" | "system" | "manual" | "none"
 	ProxyURL      string
+
+	// OAuth2 settings, when the auth panel uses that type. The token is
+	// fetched (and cached) by the worker before the request goes out.
+	OAuth *oauthSettings
+
+	// Delay makes the runner wait before dialing; the send path leaves it 0.
+	Delay time.Duration
 }
 
 // httpResult is what the worker returns to the page.
@@ -331,6 +338,10 @@ func authHeaders(a authConfig, envs []kv) []kv {
 			return nil
 		}
 		return []kv{{Key: k, Value: substituteVars(a.Value, envs)}}
+	case "oauth2":
+		// the worker adds Authorization after it has a token; a header the
+		// user typed still overrides it, as with the other auth kinds
+		return nil
 	}
 	return nil
 }
@@ -540,6 +551,22 @@ func doRequest(ctx context.Context, o *outgoing) (httpResult, error) {
 		return httpResult{Err: "无法构造请求: " + err.Error()}, nil
 	}
 
+	client, err := newHTTPClient(o, o.ProxyMode)
+	if err != nil {
+		return httpResult{Err: err.Error()}, nil
+	}
+	start := time.Now()
+	// OAuth2 needs a token before the request: a cached one, a refresh, or a
+	// fresh grant. Setting it before the header rows lets a hand-typed
+	// Authorization win, the same rule the other auth kinds follow.
+	if o.OAuth != nil {
+		tok, terr := oauthAccessToken(ctx, client, *o.OAuth)
+		if terr != nil {
+			return httpResult{Err: "OAuth2: " + terr.Error(), Elapsed: time.Since(start)}, nil
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+
 	for _, h := range o.Headers {
 		if h.Disabled {
 			continue
@@ -560,11 +587,6 @@ func doRequest(ctx context.Context, o *outgoing) (httpResult, error) {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 
-	client, err := newHTTPClient(o, o.ProxyMode)
-	if err != nil {
-		return httpResult{Err: err.Error()}, nil
-	}
-	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil && (o.ProxyMode == "" || o.ProxyMode == "auto") && retryViaSystemProxy(err, req.URL) {
 		// the direct connection died before it could talk HTTP: machines behind

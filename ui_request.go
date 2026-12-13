@@ -435,7 +435,7 @@ func (m *model) formPanel(c ui.C, theme *ui.Theme) {
 
 // authTypes are the auth panel's kinds; authConfig.Type stores the key, the
 // panel shows the label.
-var authTypes = []string{"", "basic", "bearer", "apikey"}
+var authTypes = []string{"", "basic", "bearer", "apikey", "oauth2"}
 
 func authTypeLabel(t string) string {
 	switch t {
@@ -447,6 +447,8 @@ func authTypeLabel(t string) string {
 		return "Bearer"
 	case "apikey":
 		return "API Key"
+	case "oauth2":
+		return "OAuth 2.0"
 	}
 	return t
 }
@@ -464,6 +466,8 @@ func authHint(a authConfig) string {
 			return "发送请求头 " + a.Key + ": <值>"
 		}
 		return "发送一个自定义请求头"
+	case "oauth2":
+		return "自动获取 Access Token 并附带 Authorization: Bearer"
 	}
 	return ""
 }
@@ -477,9 +481,13 @@ func (m *model) authPanel(c ui.C, theme *ui.Theme) {
 		ui.Row(c).PadX(10).PadY(7).Gap(12).Items(ui.Center).Background(theme.Muted).Children(func() {
 			ui.Text(c, "类型").Muted().FontSize(12)
 			ui.Choice(c, &t.auth.Type, authTypes, authTypeLabel)
-			ui.Spacer(c)
-			if h := authHint(t.auth); h != "" {
-				ui.Text(c, h).Muted().FontSize(12).Ellipsis()
+			if t.auth.Type == "oauth2" {
+				m.oauthHeader(c, t)
+			} else {
+				ui.Spacer(c)
+				if h := authHint(t.auth); h != "" {
+					ui.Text(c, h).Muted().FontSize(12).Ellipsis()
+				}
 			}
 		})
 		ui.Column(c).Grow(1).Pad(10).Gap(8).Children(func() {
@@ -496,13 +504,89 @@ func (m *model) authPanel(c ui.C, theme *ui.Theme) {
 					ui.TextField(c, &t.auth.Key, "头名", "X-API-Key").Width(220)
 					ui.TextField(c, &t.auth.Value, "值", "").Grow(1).Secure()
 				})
+			case "oauth2":
+				m.oauthPanel(c, t)
 			case "":
-				emptyState(c, theme, icoLock, "无需认证", "选择 Basic、Bearer 或 API Key，请求头会自动生成")
+				emptyState(c, theme, icoLock, "无需认证", "选择 Basic、Bearer、API Key 或 OAuth 2.0，请求头会自动生成")
 			}
 			if t.auth.Type != "" {
 				ui.Text(c, "认证不影响下方请求头表；同名头以请求头表为准。").Muted().FontSize(12)
 			}
 		})
+	})
+}
+
+// oauthHeader puts the token state and the flow controls in the panel's header
+// band: below the fields they would be clipped by a short editor pane, the
+// same reason the kv tables keep their buttons here.
+func (m *model) oauthHeader(c ui.C, t *tabState) {
+	status := ""
+	cfg := oauthSettingsOf(t.auth, m.activeEnvs())
+	if cfg != nil {
+		if m.oauthBusy {
+			status = "等待浏览器完成授权…"
+		} else {
+			status = oauthStatusText(*cfg)
+		}
+	}
+	ui.Text(c, status).Muted().FontSize(12).Grow(1).Ellipsis()
+	if normalizeOAuthGrant(t.auth.OAuthGrant) == "authorization_code" {
+		if ui.Button(c, "获取 Token").Small().Outline().Icon(icoLock).Disabled(m.oauthBusy).
+			Tooltip("打开浏览器完成授权，回调到本机后自动换取 Token").Clicked() {
+			cfg := oauthSettingsOf(t.auth, m.activeEnvs())
+			if cfg != nil {
+				c.After(func() {
+					m.oauthSeq++
+					m.oauthBusy = true
+					m.oauthFlowKey = &oauthFlowKey{
+						cfg: *cfg, nonce: m.oauthSeq,
+						tlsSkipVerify: m.tlsSkipVerify, tlsCACert: m.tlsCACert,
+						proxyMode: m.proxyMode, proxyURL: m.proxyURL,
+					}
+					m.invalidate()
+				})
+			}
+		}
+	}
+	if ui.Button(c, "清除").Small().Ghost().Tooltip("丢弃内存里缓存的 Token").Clicked() {
+		cfg := oauthSettingsOf(t.auth, m.activeEnvs())
+		if cfg != nil {
+			c.After(func() {
+				oauthCacheDelete(*cfg)
+				m.toaster.Show("已清除", "OAuth2 Token 已从内存缓存移除", ui.ToastSuccess)
+				m.invalidate()
+			})
+		}
+	}
+}
+
+// oauthPanel is the OAuth 2.0 section of the auth panel: the grant, its
+// endpoints and credentials. Only the authorization-code grant needs a browser
+// round trip; the other two fetch a token inside the send itself.
+func (m *model) oauthPanel(c ui.C, t *tabState) {
+	grant := normalizeOAuthGrant(t.auth.OAuthGrant)
+	ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+		ui.Text(c, "授权方式").Muted().FontSize(12)
+		ui.Choice(c, &t.auth.OAuthGrant, oauthGrants, oauthGrantLabel)
+		ui.Choice(c, &t.auth.OAuthAuthStyle, oauthAuthStyles, oauthAuthStyleLabel)
+		ui.TextField(c, &t.auth.OAuthClientID, "Client ID", "client id").Grow(1)
+		ui.TextField(c, &t.auth.OAuthClientSecret, "Client Secret", "secret").Grow(1).Secure()
+	})
+	ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+		if grant == "authorization_code" {
+			ui.TextField(c, &t.auth.OAuthAuthURL, "授权地址", "https://example.com/oauth/authorize").Grow(1)
+		}
+		ui.TextField(c, &t.auth.OAuthTokenURL, "Token URL", "https://example.com/oauth/token").Grow(1)
+	})
+	ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+		ui.TextField(c, &t.auth.OAuthScope, "Scope", "read write").Grow(1)
+		if grant == "authorization_code" {
+			ui.TextField(c, &t.auth.OAuthRedirect, "回调地址", "留空自动使用本机随机端口").Width(300)
+		}
+		if grant == "password" {
+			ui.TextField(c, &t.auth.OAuthUser, "用户名", "username").Width(180)
+			ui.TextField(c, &t.auth.OAuthPass, "密码", "").Width(180).Secure()
+		}
 	})
 }
 

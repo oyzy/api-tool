@@ -16,20 +16,27 @@ import (
 )
 
 // runStats sums a run's steps: how many passed, how many failed (a step fails
-// on a transport error, a non-2xx where it wanted 2xx, or a failed assertion),
-// and how much wall time the steps took in total.
+// on a transport error, a 5xx, or a failed assertion; a 4xx is left to the
+// assertions, which may expect it), and how much wall time the steps took.
 type runStats struct {
 	pass, fail, assertFailed int
 	total                    time.Duration
 }
 
+// failed reports whether a step counts as a failure: a transport error, a
+// server-side 5xx, or a failed assertion. A 4xx is left to the assertions —
+// a test may well expect 404.
+func (r runResult) failed() bool {
+	return !r.ok || r.status >= 500 || r.assertFailed > 0
+}
+
 func runStatsOf(rs []runResult) runStats {
 	var s runStats
 	for _, r := range rs {
-		if r.ok && r.assertFailed == 0 {
-			s.pass++
-		} else {
+		if r.failed() {
 			s.fail++
+		} else {
+			s.pass++
 		}
 		s.assertFailed += r.assertFailed
 		s.total += r.elapsed
@@ -55,7 +62,13 @@ func (m *model) runResultsPanel(c ui.C, theme *ui.Theme) {
 			ui.Text(c, fmt.Sprintf("集合运行 %d/%d", len(m.runResults), len(m.runQueue))).Muted().FontSize(12)
 			if m.running {
 				ui.Text(c, verdict).FontSize(12).Color(vColor)
+				if m.runNote != "" {
+					ui.Text(c, m.runNote).FontSize(12).Muted().Ellipsis()
+				}
 				ui.Spacer(c).Grow(1)
+				if ui.Button(c, "停止").Small().Ghost().Tooltip("结束本次运行（当前请求会被取消）").Clicked() {
+					c.After(func() { m.stopRun() })
+				}
 			} else {
 				// done: the summary folds the step rows away — a click opens
 				// them again, so the response area keeps its height
@@ -75,9 +88,21 @@ func (m *model) runResultsPanel(c ui.C, theme *ui.Theme) {
 					c.After(func() { m.runFolded = !m.runFolded })
 				}
 				ui.Spacer(c).Grow(1)
-				if ui.Button(c, "复制报告").Small().Ghost().Icon(icoCopy).Tooltip("Markdown 报告，可直接贴进工单或群聊").Clicked() {
-					m.copyRunReport()
+				reportBtn := ui.Button(c, "报告").Small().Ghost().Icon(icoCopy)
+				if reportBtn.Clicked() {
+					m.runReportMenuOpen = true
 				}
+				ui.Menu(c, reportBtn, &m.runReportMenuOpen, func(menu *ui.MenuItems) {
+					if menu.Item("复制 Markdown 报告").Clicked() {
+						m.copyRunReport()
+					}
+					if menu.Item("导出 JUnit XML…").Clicked() {
+						c.After(func() { m.saveRunReport("junit") })
+					}
+					if menu.Item("导出 HTML…").Clicked() {
+						c.After(func() { m.saveRunReport("html") })
+					}
+				})
 			}
 		})
 		if m.running || !m.runFolded {
@@ -87,12 +112,18 @@ func (m *model) runResultsPanel(c ui.C, theme *ui.Theme) {
 			ui.Column(c).Gap(4).MaxHeight(160).Clip().Children(func() {
 				for _, r := range m.runResults {
 					color := theme.Success
-					if !r.ok || r.assertFailed > 0 {
+					if r.failed() {
 						color = theme.Danger
 					}
 					display := r.name
+					if m.runIters > 1 {
+						display += " · 第" + strconv.Itoa(r.iter+1) + "轮"
+					}
 					if r.row >= 0 {
 						display += " · 第" + strconv.Itoa(r.row+1) + "行"
+					}
+					if r.attempts > 1 {
+						display += " · 重试" + strconv.Itoa(r.attempts-1)
 					}
 					ui.Row(c).Gap(8).Items(ui.Center).PadY(3).Children(func() {
 						ui.Text(c, display).Grow(1).Ellipsis()
@@ -164,13 +195,24 @@ func runReportMarkdown(rs []runResult, now time.Time, dataFile string, cols []st
 	return b.String()
 }
 
-// stepLabel names a run's step in reports: the entry's name, plus the data row
-// when the run is data-driven.
+// stepLabel names a run's step in reports: the entry's name, plus its
+// iteration, data row and retry count when those apply.
 func stepLabel(r runResult) string {
-	if r.row >= 0 {
-		return r.name + "（数据第 " + strconv.Itoa(r.row+1) + " 行）"
+	name := r.name
+	var notes []string
+	if r.iter > 0 {
+		notes = append(notes, "第 "+strconv.Itoa(r.iter+1)+" 轮")
 	}
-	return r.name
+	if r.row >= 0 {
+		notes = append(notes, "数据第 "+strconv.Itoa(r.row+1)+" 行")
+	}
+	if r.attempts > 1 {
+		notes = append(notes, "重试 "+strconv.Itoa(r.attempts-1)+" 次")
+	}
+	if len(notes) > 0 {
+		name += "（" + strings.Join(notes, " · ") + "）"
+	}
+	return name
 }
 
 // countDataRows counts the distinct data rows a run covered — max row + 1,
@@ -281,25 +323,56 @@ func (m *model) startDataRun(indices []int, file string, cols []string, rows [][
 	if len(indices) == 0 {
 		return
 	}
+	iters := m.runIterationCount()
 	var steps []runStep
-	if len(rows) == 0 {
-		for _, idx := range indices {
-			steps = append(steps, runStep{idx: idx, row: -1})
-		}
-	} else {
-		for r := range rows {
+	for it := 0; it < iters; it++ {
+		if len(rows) == 0 {
 			for _, idx := range indices {
-				steps = append(steps, runStep{idx: idx, row: r})
+				steps = append(steps, runStep{idx: idx, row: -1, iter: it})
+			}
+		} else {
+			for r := range rows {
+				for _, idx := range indices {
+					steps = append(steps, runStep{idx: idx, row: r, iter: it})
+				}
 			}
 		}
 	}
 	m.runQueue = steps
 	m.runIndex = 0
+	m.runAttempt = 0
+	m.runIters = iters
+	m.runNote = ""
 	m.runResults = nil
 	m.running = true
 	m.runFolded = false // a fresh run shows its step rows live
 	m.dataRunFile, m.dataRunCols, m.dataRunRows = file, cols, rows
 	m.setNextRun()
+	m.invalidate()
+}
+
+// runIterationCount, runRetryCount and runDelay clamp the stored runner
+// settings, so a hand-edited store cannot turn them into runaway values.
+func (m *model) runIterationCount() int {
+	return min(max(m.runIterations, 1), 100)
+}
+
+func (m *model) runRetryCount() int {
+	return min(max(m.runRetries, 0), 10)
+}
+
+func (m *model) runDelay() time.Duration {
+	return time.Duration(min(max(m.runDelayMs, 0), 60000)) * time.Millisecond
+}
+
+// stopRun ends the queue; dropping runKey cancels the request in flight.
+func (m *model) stopRun() {
+	m.running = false
+	m.runKey = nil
+	m.runIndex = len(m.runQueue)
+	m.runAttempt = 0
+	m.runNote = ""
+	m.runFolded = true
 	m.invalidate()
 }
 
@@ -330,10 +403,16 @@ func (m *model) setNextRun() {
 	if m.runIndex >= len(m.runQueue) {
 		m.running = false
 		m.runKey = nil
+		m.runNote = ""
 		return
 	}
 	step := m.runQueue[m.runIndex]
 	m.runKey = m.toOutgoing(m.collections[step.idx], m.t().followRedirects, m.runEnvs(step.row))
+	// the pause belongs between steps (and before a retry), not before the
+	// very first request of a run
+	if m.runIndex > 0 || m.runAttempt > 0 {
+		m.runKey.Delay = m.runDelay()
+	}
 }
 
 func (m *model) advanceRun(r httpResult, err error) {
@@ -356,17 +435,32 @@ func (m *model) advanceRun(r httpResult, err error) {
 			details = append(details, cr.desc+"（"+cr.detail+"）")
 		}
 	}
+	failure := r.Err != "" || r.Status >= 500 || failed > 0
+	// A retry keeps the step at the queue's head: the failed attempt's
+	// variables are NOT extracted (only the attempt that counts may feed the
+	// chain) and its result is not recorded. Stop-on-failure waits until the
+	// retries are used up before ending the run.
+	if failure && m.runAttempt < m.runRetryCount() {
+		m.runAttempt++
+		m.runNote = fmt.Sprintf("%s 失败，正在重试 %d/%d…", name, m.runAttempt, m.runRetryCount())
+		m.runKey = m.toOutgoing(m.collections[idx], m.t().followRedirects, envs)
+		m.runKey.Delay = m.runDelay()
+		m.invalidate()
+		return
+	}
 	// the variable chain: 存变量-flagged assertions write their extracted
 	// values into the active environment BEFORE the next step starts, so its
 	// {{references}} resolve to what the previous step actually returned
 	m.applyExtractedVars(extractVars(m.collections[idx].Assertions, r.Body))
 	excerpt := ""
-	if failed > 0 || r.Status >= 400 || r.Err != "" {
+	if failure {
 		excerpt = bodyExcerpt(r.Body, 240)
 	}
 	m.runResults = append(m.runResults, runResult{
 		name:         name,
 		row:          step.row,
+		iter:         step.iter,
+		attempts:     m.runAttempt + 1,
 		status:       r.Status,
 		elapsed:      r.Elapsed,
 		ok:           r.Err == "",
@@ -376,12 +470,35 @@ func (m *model) advanceRun(r httpResult, err error) {
 		assertDetail: strings.Join(details, "；"),
 		bodyExcerpt:  excerpt,
 	})
+	m.runAttempt = 0
+	m.runNote = ""
+	if failure && m.runStopOnFail {
+		m.running = false
+		m.runKey = nil
+		m.runIndex = len(m.runQueue)
+		m.runFolded = true
+		m.toaster.Show("运行已停止", name+" 失败（"+failureReason(r, failed)+"），后续步骤未执行", ui.ToastError)
+		m.invalidate()
+		return
+	}
 	m.runIndex++
 	m.setNextRun()
 	if !m.running {
 		m.runFolded = true // done: fold to the summary until asked to open
 	}
 	m.invalidate()
+}
+
+// failureReason names why a step failed, for the stop-on-failure toast.
+func failureReason(r httpResult, failedAssertions int) string {
+	switch {
+	case r.Err != "":
+		return "请求错误"
+	case r.Status >= 500:
+		return "HTTP " + strconv.Itoa(r.Status)
+	default:
+		return "断言失败 " + strconv.Itoa(failedAssertions) + " 条"
+	}
 }
 
 // bodyExcerpt is a response body's opening stretch on one line, for the run

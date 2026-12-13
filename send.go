@@ -44,6 +44,7 @@ func (m *model) buildOutgoing() *outgoing {
 		TLSCACert:       m.tlsCACert,
 		ProxyMode:       m.proxyMode,
 		ProxyURL:        m.proxyURL,
+		OAuth:           oauthSettingsOf(m.t().auth, envs),
 	}
 }
 
@@ -239,5 +240,6 @@ func (m *model) toOutgoing(s savedRequest, follow bool, envs []kv) *outgoing {
 		TLSCACert:       m.tlsCACert,
 		ProxyMode:       m.proxyMode,
 		ProxyURL:        m.proxyURL,
+		OAuth:           oauthSettingsOf(s.Auth, envs),
 	}
 }

@@ -127,6 +127,28 @@ type model struct {
 	cookiesOpen   bool
 	cookiesReveal bool
 
+	// OAuth2 authorization-code flow: a browser and a loopback listener run in
+	// an effect; oauthBusy paints the waiting state on the auth panel.
+	oauthFlow    *ui.EffectState[oauthGrantResult, oauthFlowKey]
+	oauthFlowKey *oauthFlowKey
+	oauthSeq     int
+	oauthBusy    bool
+
+	// collection runner settings (persisted) and the current run's retry and
+	// iteration bookkeeping
+	runIterations     int
+	runDelayMs        int
+	runRetries        int
+	runStopOnFail     bool
+	runSettingsOpen   bool
+	runIterText       string
+	runDelayText      string
+	runRetryText      string
+	runReportMenuOpen bool
+	runAttempt        int
+	runIters          int
+	runNote           string // while retrying: which step failed and which try this is
+
 	// history snapshot settings (the live values are persisted)
 	historyKeep         int  // newest entries that keep a response; 0 = 50
 	historyBodyKiB      int  // body bytes kept per entry, in KiB; 0 = 128
@@ -240,14 +262,16 @@ type model struct {
 
 // runResult is one finished request of a collection run.
 // runStep is one entry of a run's queue: a collection entry, and the data row
-// it runs with (row -1 is a plain run without data).
+// and iteration it runs with (row -1 is a plain run without data).
 type runStep struct {
-	idx, row int
+	idx, row, iter int
 }
 
 type runResult struct {
 	name         string
 	row          int // the data row this step ran with, -1 = plain run
+	iter         int // the iteration this step ran in, 0 = first
+	attempts     int // how many tries the step took (1 = no retry)
 	status       int
 	elapsed      time.Duration
 	ok           bool
@@ -271,8 +295,29 @@ func newModel() *model {
 		dataPath = loadLocationOverride() // the user's chosen directory survives restarts
 	}
 	m.runEff = ui.NewEffectKeyed[httpResult, *outgoing](func(ctx context.Context, o *outgoing) (httpResult, error) {
+		// a runner delay runs inside the effect, so it is cancellable like the
+		// request itself and never blocks the paint thread
+		if o.Delay > 0 {
+			select {
+			case <-time.After(o.Delay):
+			case <-ctx.Done():
+				return httpResult{}, ctx.Err()
+			}
+		}
 		return doRequest(ctx, o)
 	}).Sequential()
+	m.oauthFlow = ui.NewEffectKeyed[oauthGrantResult, oauthFlowKey](func(ctx context.Context, k oauthFlowKey) (oauthGrantResult, error) {
+		client, err := newHTTPClient(&outgoing{
+			TLSSkipVerify: k.tlsSkipVerify,
+			TLSCACert:     k.tlsCACert,
+			ProxyMode:     k.proxyMode,
+			ProxyURL:      k.proxyURL,
+		}, k.proxyMode)
+		if err != nil {
+			return oauthGrantResult{}, err
+		}
+		return oauthAuthorize(ctx, client, k.cfg)
+	})
 	m.updateEff = ui.NewEffectKeyed[updateInfo, int](func(ctx context.Context, _ int) (updateInfo, error) {
 		return fetchUpdate(ctx)
 	})
@@ -311,6 +356,10 @@ func (m *model) applyStore(data storeData) {
 	m.historySkipHeaders = data.HistorySkipHeaders
 	m.historySkipBody = data.HistorySkipBody
 	m.historyNoRedact = data.HistoryNoRedact
+	m.runIterations = min(max(data.RunIterations, 1), 100)
+	m.runDelayMs = min(max(data.RunDelayMs, 0), 60000)
+	m.runRetries = min(max(data.RunRetries, 0), 10)
+	m.runStopOnFail = data.RunStopOnFail
 	for _, s := range m.history { // ids keep growing across restarts
 		if s.ID > m.historySeq {
 			m.historySeq = s.ID
