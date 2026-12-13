@@ -438,28 +438,40 @@ func proxyFuncFor(mode, manual string) (func(*http.Request) (*url.URL, error), e
 // direct attempt and the system-proxy fallback, so TLS trust and cookies never
 // change between them.
 func newHTTPClient(o *outgoing, proxyMode string) (*http.Client, error) {
-	proxy, err := proxyFuncFor(proxyMode, o.ProxyURL)
-	if err != nil {
-		return nil, err
-	}
+	mode := strings.TrimSpace(proxyMode)
 	tlsCfg, err := buildTLSConfig(o)
 	if err != nil {
 		return nil, err
-	}
-	transport := &http.Transport{Proxy: proxy, ForceAttemptHTTP2: true}
-	if tlsCfg != nil {
-		transport.TLSClientConfig = tlsCfg
 	}
 	timeout := 30 * time.Second
 	if o.TimeoutSec > 0 {
 		timeout = time.Duration(o.TimeoutSec) * time.Second
 	}
-	client := &http.Client{Timeout: timeout, Transport: transport, Jar: o.Jar}
+	client := &http.Client{Timeout: timeout, Jar: o.Jar}
 	if !o.FollowRedirects {
 		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		}
 	}
+	// The automatic default keeps the standard transport, with its shared
+	// connection pool and environment proxy support — exactly the behaviour
+	// before connection settings existed. Only a real customisation gets its
+	// own transport.
+	if tlsCfg == nil && (mode == "" || mode == "auto") {
+		return client, nil
+	}
+	proxy, err := proxyFuncFor(mode, o.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	if mode == "" || mode == "auto" {
+		proxy = http.ProxyFromEnvironment
+	}
+	transport := &http.Transport{Proxy: proxy, ForceAttemptHTTP2: true}
+	if tlsCfg != nil {
+		transport.TLSClientConfig = tlsCfg
+	}
+	client.Transport = transport
 	return client, nil
 }
 
