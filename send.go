@@ -39,6 +39,11 @@ func (m *model) buildOutgoing() *outgoing {
 		Envs:            envs,
 		FollowRedirects: m.t().followRedirects,
 		TimeoutSec:      m.timeoutSec,
+		Jar:             m.jar,
+		TLSSkipVerify:   m.tlsSkipVerify,
+		TLSCACert:       m.tlsCACert,
+		ProxyMode:       m.proxyMode,
+		ProxyURL:        m.proxyURL,
 	}
 }
 
@@ -59,19 +64,40 @@ func (m *model) send() {
 	entry.Time = time.Now().Format("2006-01-02 15:04:05")
 	m.history = append([]savedRequest{entry}, m.history...)
 	m.t().histID = entry.ID
-	if len(m.history) > 200 {
-		m.history = m.history[:200]
+	// keep the visible list at least as long as the snapshot window, so a
+	// larger snapshot setting is not silently cut by the list cap
+	if limit := max(200, m.historyResponseLimit()); len(m.history) > limit {
+		m.history = m.history[:limit]
 	}
 	m.trimHistoryResponses()
 	m.rebuildHistRows()
 	m.persist()
 }
 
-// trimHistoryResponses drops the snapshots of entries past the newest
-// maxHistoryResponses: rewriting the store after every send stays small, and
-// the recent history — the part one actually reopens — keeps its responses.
+// historyResponseLimit is the number of newest entries that keep a response
+// snapshot; 0 in the store means the default 50, and the dialog's maximum is
+// enforced here too so a hand-edited store cannot grow it without bound.
+func (m *model) historyResponseLimit() int {
+	if m.historyKeep <= 0 {
+		return maxHistoryResponses
+	}
+	return min(m.historyKeep, 500)
+}
+
+// historyBodyLimit is the per-entry body cap in bytes; 0 means the default
+// 128 KiB, and the dialog's maximum is 10 MiB.
+func (m *model) historyBodyLimit() int {
+	if m.historyBodyKiB <= 0 {
+		return maxHistoryBody
+	}
+	return min(m.historyBodyKiB, 10240) * 1024
+}
+
+// trimHistoryResponses drops the snapshots of entries past the configured
+// window: rewriting the store after every send stays small, and the recent
+// history — the part one actually reopens — keeps its responses.
 func (m *model) trimHistoryResponses() {
-	for i := maxHistoryResponses; i < len(m.history); i++ {
+	for i := m.historyResponseLimit(); i < len(m.history); i++ {
 		h := &m.history[i]
 		h.RespStatus = ""
 		h.RespHeaders = nil
@@ -82,17 +108,28 @@ func (m *model) trimHistoryResponses() {
 	}
 }
 
-// capHistoryBody bounds the body a history entry keeps. A cut inside a rune is
-// pulled back to the rune's start so the stored text stays valid UTF-8.
+// capHistoryBody bounds the body a history entry keeps at the default limit;
+// tests and older callers use it directly.
 func capHistoryBody(body string) (string, bool) {
-	if len(body) <= maxHistoryBody {
+	return capHistoryBodyAt(body, maxHistoryBody)
+}
+
+// capHistoryBodyAt bounds a body at limit bytes. A cut inside a rune is pulled
+// back to the rune's start so the stored text stays valid UTF-8.
+func capHistoryBodyAt(body string, limit int) (string, bool) {
+	if limit < 1 || len(body) <= limit {
 		return body, false
 	}
-	cut := maxHistoryBody
+	cut := limit
 	for cut > 0 && !utf8.RuneStart(body[cut]) {
 		cut--
 	}
-	return body[:cut] + "\n…（历史仅保留响应前 128 KiB，完整响应请重新发送）", true
+	return body[:cut] + fmt.Sprintf("\n…（历史仅保留响应前 %d KiB，完整响应请重新发送）", limit/1024), true
+}
+
+// capHistoryBody applies the configured body cap.
+func (m *model) capHistoryBody(body string) (string, bool) {
+	return capHistoryBodyAt(body, m.historyBodyLimit())
 }
 
 // applyResult stores a finished send in the tab that started it: the request
@@ -126,12 +163,23 @@ func (m *model) applyResult(i int, r httpResult, err error) {
 	if t.histID != 0 {
 		for hi := range m.history {
 			if m.history[hi].ID == t.histID {
-				body, truncated := capHistoryBody(r.Body)
+				var body string
+				var truncated bool
+				if !m.historySkipBody {
+					body, truncated = m.capHistoryBody(r.Body)
+				}
+				var headers []kv
+				if !m.historySkipHeaders {
+					headers = append([]kv(nil), r.Headers...)
+					if !m.historyNoRedact {
+						headers = redactHeaders(headers)
+					}
+				}
 				h := &m.history[hi]
 				h.Status = r.Status
 				h.Ms = r.Elapsed.Milliseconds()
 				h.RespStatus = r.StatusText
-				h.RespHeaders = append([]kv(nil), r.Headers...)
+				h.RespHeaders = headers
 				h.RespBody = body
 				h.RespSize = r.Size
 				h.RespErr = r.Err
@@ -186,5 +234,10 @@ func (m *model) toOutgoing(s savedRequest, follow bool, envs []kv) *outgoing {
 		Envs:            append([]kv(nil), envs...),
 		FollowRedirects: follow,
 		TimeoutSec:      m.timeoutSec,
+		Jar:             m.jar,
+		TLSSkipVerify:   m.tlsSkipVerify,
+		TLSCACert:       m.tlsCACert,
+		ProxyMode:       m.proxyMode,
+		ProxyURL:        m.proxyURL,
 	}
 }

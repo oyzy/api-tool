@@ -120,6 +120,233 @@ func (m *model) reqSettingsDialog(c ui.C) {
 	})
 }
 
+var proxyModes = []string{"auto", "system", "manual", "none"}
+
+func proxyModeLabel(mode string) string {
+	switch mode {
+	case "system":
+		return "系统代理"
+	case "manual":
+		return "手动"
+	case "none":
+		return "直连"
+	}
+	return "自动"
+}
+
+// openConnSettings fills the dialog's drafts from the live connection
+// settings; Save applies them and Cancel leaves the live values alone.
+func (m *model) openConnSettings() {
+	m.tlsSkipDraft = m.tlsSkipVerify
+	m.tlsCADraft = m.tlsCACert
+	m.proxyModeDraft = normalizeProxyMode(m.proxyMode)
+	m.proxyURLDraft = m.proxyURL
+	m.connSettingsOpen = true
+}
+
+// connSettingsDialog edits TLS trust and the proxy every send uses. The
+// choices apply to the request client and its system-proxy fallback alike.
+func (m *model) connSettingsDialog(c ui.C) {
+	ui.Modal(c, &m.connSettingsOpen, "连接设置", func() {
+		ui.Column(c).Gap(10).Children(func() {
+			ui.Text(c, "TLS").Muted().FontSize(12)
+			ui.Checkbox(c, &m.tlsSkipDraft, "跳过证书校验（仅用于自签名测试环境）")
+			ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+				ui.Text(c, "自定义 CA").Muted()
+				ui.TextField(c, &m.tlsCADraft, "证书路径", "留空使用系统信任的根证书").Grow(1)
+				if ui.Button(c, "选择…").Small().Outline().Icon(icoFolder).Clicked() {
+					if files, err := app.OpenFiles(app.OpenFileOptions{
+						Title:   "选择 CA 证书",
+						Filters: []app.FileFilter{{Name: "证书", Pattern: "*.pem;*.crt;*.cer"}},
+					}); err == nil && len(files) > 0 {
+						c.After(func() {
+							m.tlsCADraft = files[0]
+							if m.inv != nil {
+								m.inv.Invalidate()
+							}
+						})
+					}
+				}
+			})
+			ui.Text(c, "自定义 CA 会追加到系统根证书，而不是替换它。").Muted().FontSize(12)
+			ui.Text(c, "代理").Muted().FontSize(12)
+			ui.Choice(c, &m.proxyModeDraft, proxyModes, proxyModeLabel)
+			if m.proxyModeDraft == "manual" {
+				ui.TextField(c, &m.proxyURLDraft, "代理地址", "http://127.0.0.1:7897")
+			}
+			ui.Text(c, "自动：先直连，失败后尝试系统代理；系统代理：始终走系统设置；直连：从不使用代理。").Muted().FontSize(12)
+		})
+	}, func() {
+		ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
+			if ui.Button(c, "取消").Outline().Clicked() {
+				m.connSettingsOpen = false
+			}
+			if ui.Button(c, "保存").Clicked() {
+				mode := normalizeProxyMode(m.proxyModeDraft)
+				if _, err := proxyFuncFor(mode, m.proxyURLDraft); err != nil {
+					m.toaster.Show("代理设置无效", err.Error(), ui.ToastError)
+					return
+				}
+				ca := strings.TrimSpace(m.tlsCADraft)
+				if _, err := buildTLSConfig(&outgoing{TLSCACert: ca, TLSSkipVerify: m.tlsSkipDraft}); err != nil {
+					m.toaster.Show("CA 证书无效", err.Error(), ui.ToastError)
+					return
+				}
+				m.tlsSkipVerify = m.tlsSkipDraft
+				m.tlsCACert = ca
+				m.proxyMode = mode
+				m.proxyURL = strings.TrimSpace(m.proxyURLDraft)
+				m.connSettingsOpen = false
+				m.persist()
+				m.toaster.Show("连接设置已保存", "TLS 与代理将应用于后续请求", ui.ToastSuccess)
+			}
+		})
+	})
+}
+
+// openHistorySettings fills the history dialog's drafts from the live values.
+func (m *model) openHistorySettings() {
+	m.historyKeepText = strconv.Itoa(m.historyKeep)
+	m.historyBodyText = strconv.Itoa(m.historyBodyKiB)
+	m.historySaveHeaders = !m.historySkipHeaders
+	m.historySaveBody = !m.historySkipBody
+	m.historyRedact = !m.historyNoRedact
+	m.historySettingsOpen = true
+}
+
+// historySettingsDialog edits how much response the history file keeps.
+func (m *model) historySettingsDialog(c ui.C) {
+	ui.Modal(c, &m.historySettingsOpen, "历史设置", func() {
+		ui.Column(c).Gap(10).Children(func() {
+			ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+				ui.Text(c, "保留快照条数").Muted()
+				ui.TextField(c, &m.historyKeepText, "条数", "50").Width(100)
+				ui.Text(c, "最近多少条历史保留响应").Muted().FontSize(12)
+			})
+			ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+				ui.Text(c, "单条正文上限").Muted()
+				ui.TextField(c, &m.historyBodyText, "KiB", "128").Width(100)
+				ui.Text(c, "KiB，超出部分截断").Muted().FontSize(12)
+			})
+			ui.Checkbox(c, &m.historySaveHeaders, "保存响应头")
+			ui.Checkbox(c, &m.historySaveBody, "保存响应体")
+			ui.Checkbox(c, &m.historyRedact, "自动脱敏 Authorization / Cookie")
+			ui.Text(c, "关闭响应头或响应体可缩小 data.json；历史仍会保留状态码与耗时。").Muted().FontSize(12)
+		})
+	}, func() {
+		ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
+			if ui.Button(c, "取消").Outline().Clicked() {
+				m.historySettingsOpen = false
+			}
+			if ui.Button(c, "保存").Clicked() {
+				keep, ok := parseSettingInt(m.historyKeepText, 0, 500)
+				if !ok {
+					m.toaster.Show("历史设置无效", "保留条数应为 0～500，0 表示默认 50", ui.ToastError)
+					return
+				}
+				body, ok := parseSettingInt(m.historyBodyText, 0, 10240)
+				if !ok {
+					m.toaster.Show("历史设置无效", "正文上限应为 0～10240 KiB，0 表示默认 128 KiB", ui.ToastError)
+					return
+				}
+				m.historyKeep = keep
+				m.historyBodyKiB = body
+				m.historySkipHeaders = !m.historySaveHeaders
+				m.historySkipBody = !m.historySaveBody
+				m.historyNoRedact = !m.historyRedact
+				m.historySettingsOpen = false
+				m.trimHistoryResponses()
+				m.persist()
+				m.toaster.Show("历史设置已保存", fmt.Sprintf("保留 %d 条 / 单条 %d KiB", m.historyResponseLimit(), m.historyBodyLimit()/1024), ui.ToastSuccess)
+			}
+		})
+	})
+}
+
+// parseSettingInt parses a settings field, where empty or 0 means "use the
+// default" and anything else must fall inside [0, max].
+func parseSettingInt(text string, minValue, maxValue int) (int, bool) {
+	v := strings.TrimSpace(text)
+	if v == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < minValue || n > maxValue {
+		return 0, false
+	}
+	return n, true
+}
+
+// cookiesDialog lists the live cookie session and offers a one-click wipe.
+// Values stay masked until the reader asks to see them.
+func (m *model) cookiesDialog(c ui.C) {
+	ui.Modal(c, &m.cookiesOpen, "Cookie 管理", func() {
+		rows := m.jar.list()
+		theme := c.Theme()
+		ui.Column(c).Gap(8).Height(320).Children(func() {
+			ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+				ui.Text(c, fmt.Sprintf("本次会话共 %d 条 Cookie", len(rows))).Muted().FontSize(12).Grow(1)
+				if len(rows) > 0 {
+					label := "显示值"
+					if m.cookiesReveal {
+						label = "隐藏值"
+					}
+					if ui.Button(c, label).Small().Ghost().Clicked() {
+						m.cookiesReveal = !m.cookiesReveal
+					}
+				}
+			})
+			if len(rows) == 0 {
+				ui.Row(c).Grow(1).Center().Children(func() {
+					ui.Text(c, "还没有 Cookie。收到带 Set-Cookie 的响应后会自动保存。").Muted().FontSize(12)
+				})
+			} else {
+				ui.Column(c).Grow(1).Clip().Border(1, theme.Border).Radius(theme.Metrics.RadiusSurface).Background(theme.Card).Children(func() {
+					ui.Scroll(c).Grow(1).Children(func() {
+						for _, ck := range rows {
+							value := maskedSecret
+							if m.cookiesReveal {
+								value = ck.Value
+							}
+							flags := ""
+							if ck.Secure {
+								flags += "Secure "
+							}
+							if ck.HTTPOnly {
+								flags += "HttpOnly"
+							}
+							expires := "会话"
+							if !ck.Session {
+								expires = ck.Expires.Format("01-02 15:04")
+							}
+							ui.Row(c).PadX(10).PadY(5).Gap(8).Items(ui.Center).Children(func() {
+								ui.Column(c).Gap(2).Width(210).Children(func() {
+									ui.Text(c, ck.Name).Mono().FontSize(12).Bold().Ellipsis()
+									ui.Text(c, cookieDomainLabel(ck.Domain, ck.Path)).Muted().FontSize(11).Ellipsis()
+								})
+								ui.Text(c, value).Mono().FontSize(12).Grow(1).Ellipsis()
+								ui.Text(c, flags+" "+expires).Muted().FontSize(11).Width(110).Ellipsis()
+							})
+						}
+					})
+				})
+			}
+			ui.Text(c, "Cookie 仅在本次运行内有效，不会写入 data.json。").Muted().FontSize(12)
+		})
+	}, func() {
+		ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
+			if ui.Button(c, "清空全部").Destructive().Disabled(len(m.jar.list()) == 0).Clicked() {
+				m.jar.clear()
+				m.cookiesReveal = false
+				m.toaster.Show("Cookie 已清空", "后续请求不再携带旧会话", ui.ToastSuccess)
+			}
+			if ui.Button(c, "关闭").Clicked() {
+				m.cookiesOpen = false
+			}
+		})
+	})
+}
+
 // aboutDialog shows the app's identity: version, shortcuts, where the data
 // lives, and the way to the repository.
 func (m *model) aboutDialog(c ui.C) {
@@ -524,6 +751,9 @@ func (m *model) switchDataDir(dir string) error {
 		saveLocationOverride(dir)
 	}
 	dataPath = dir
+	if m.jar != nil {
+		m.jar.clear() // cookies belong to the workspace that set them
+	}
 	m.applyStore(loadStore())
 	return nil
 }

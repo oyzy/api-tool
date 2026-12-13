@@ -123,22 +123,31 @@ func (t *tabState) restore(s savedTab) {
 
 // storeData is everything persisted to disk.
 type storeData struct {
-	Collections  []savedRequest `json:"collections"`
-	History      []savedRequest `json:"history"`
-	Groups       []string       `json:"groups"` // folder names, in order; may hold empty folders
-	Envs         []kv           `json:"envs"`   // legacy single set
-	EnvSets      []envSet       `json:"envSets"`
-	ActiveEnv    string         `json:"activeEnv"`
-	Tabs         []savedTab     `json:"tabs"`         // the open request tabs
-	ActiveTab    int            `json:"activeTab"`    // which one was on screen
-	Theme        int            `json:"theme"`        // the theme preset's index
-	TimeoutSec   int            `json:"timeoutSec"`   // request timeout in seconds; 0 = 30
-	MockRules    []mockRule     `json:"mockRules"`    // the built-in mock server's canned endpoints
-	MockPort     int            `json:"mockPort"`     // the mock server's port; 0 = 18888
-	Sidebar      string         `json:"sidebar"`      // the sidebar tab the last session ended on
-	SplitSide    int            `json:"splitSide"`    // the sidebar pane's width, in pixels
-	SplitMain    int            `json:"splitMain"`    // the editor/response split's position
-	FollowSystem bool           `json:"followSystem"` // the theme follows the system light/dark
+	Collections        []savedRequest `json:"collections"`
+	History            []savedRequest `json:"history"`
+	Groups             []string       `json:"groups"` // folder names, in order; may hold empty folders
+	Envs               []kv           `json:"envs"`   // legacy single set
+	EnvSets            []envSet       `json:"envSets"`
+	ActiveEnv          string         `json:"activeEnv"`
+	Tabs               []savedTab     `json:"tabs"`               // the open request tabs
+	ActiveTab          int            `json:"activeTab"`          // which one was on screen
+	Theme              int            `json:"theme"`              // the theme preset's index
+	TimeoutSec         int            `json:"timeoutSec"`         // request timeout in seconds; 0 = 30
+	TLSSkipVerify      bool           `json:"tlsSkipVerify"`      // trust any server certificate (self-signed tests)
+	TLSCACert          string         `json:"tlsCACert"`          // extra PEM roots, appended to the system pool
+	ProxyMode          string         `json:"proxyMode"`          // "auto" | "system" | "manual" | "none"
+	ProxyURL           string         `json:"proxyURL"`           // manual proxy, e.g. http://127.0.0.1:7897
+	HistoryKeep        int            `json:"historyKeep"`        // newest entries that keep a response; 0 = 50
+	HistoryBodyKiB     int            `json:"historyBodyKiB"`     // response body bytes kept per entry, in KiB; 0 = 128
+	HistorySkipHeaders bool           `json:"historySkipHeaders"` // do not store response headers
+	HistorySkipBody    bool           `json:"historySkipBody"`    // do not store response bodies
+	HistoryNoRedact    bool           `json:"historyNoRedact"`    // store Authorization/Cookie values verbatim
+	MockRules          []mockRule     `json:"mockRules"`          // the built-in mock server's canned endpoints
+	MockPort           int            `json:"mockPort"`           // the mock server's port; 0 = 18888
+	Sidebar            string         `json:"sidebar"`            // the sidebar tab the last session ended on
+	SplitSide          int            `json:"splitSide"`          // the sidebar pane's width, in pixels
+	SplitMain          int            `json:"splitMain"`          // the editor/response split's position
+	FollowSystem       bool           `json:"followSystem"`       // the theme follows the system light/dark
 }
 
 // mockRule is one canned endpoint the built-in mock server serves: a request
@@ -315,20 +324,29 @@ func (m *model) persist() {
 		tabs[i] = t.snapshot()
 	}
 	saveStore(storeData{
-		Collections:  m.collections,
-		History:      m.history,
-		Groups:       m.groups,
-		EnvSets:      m.envSets,
-		ActiveEnv:    m.activeEnvName,
-		Tabs:         tabs,
-		ActiveTab:    m.tabIdx,
-		Theme:        m.themeIdx,
-		TimeoutSec:   m.timeoutSec,
-		MockRules:    m.mockRules,
-		MockPort:     m.mockPort,
-		Sidebar:      m.sidebar,
-		SplitSide:    int(m.splitSide.Pos),
-		SplitMain:    int(m.split.Pos),
-		FollowSystem: m.followSystem,
+		Collections:        m.collections,
+		History:            m.history,
+		Groups:             m.groups,
+		EnvSets:            m.envSets,
+		ActiveEnv:          m.activeEnvName,
+		Tabs:               tabs,
+		ActiveTab:          m.tabIdx,
+		Theme:              m.themeIdx,
+		TimeoutSec:         m.timeoutSec,
+		TLSSkipVerify:      m.tlsSkipVerify,
+		TLSCACert:          m.tlsCACert,
+		ProxyMode:          m.proxyMode,
+		ProxyURL:           m.proxyURL,
+		HistoryKeep:        m.historyKeep,
+		HistoryBodyKiB:     m.historyBodyKiB,
+		HistorySkipHeaders: m.historySkipHeaders,
+		HistorySkipBody:    m.historySkipBody,
+		HistoryNoRedact:    m.historyNoRedact,
+		MockRules:          m.mockRules,
+		MockPort:           m.mockPort,
+		Sidebar:            m.sidebar,
+		SplitSide:          int(m.splitSide.Pos),
+		SplitMain:          int(m.split.Pos),
+		FollowSystem:       m.followSystem,
 	})
 }

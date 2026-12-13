@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,6 +56,9 @@ type model struct {
 	theme        ui.Theme
 	themeIdx     int  // the entry of themePresets on screen
 	followSystem bool // the theme follows the system's light/dark look
+	// revealSensitive shows Authorization/Cookie values in the response
+	// headers; it is deliberately session-only and starts masked.
+	revealSensitive bool
 
 	themeMenuOpen bool
 
@@ -106,6 +110,35 @@ type model struct {
 	reqSettingsOpen bool
 	timeoutText     string
 	timeoutSec      int
+
+	// connection settings: TLS trust and the proxy used by every send
+	tlsSkipVerify    bool
+	tlsCACert        string
+	proxyMode        string // "auto" | "system" | "manual" | "none"
+	proxyURL         string
+	connSettingsOpen bool
+	tlsSkipDraft     bool
+	tlsCADraft       string
+	proxyModeDraft   string
+	proxyURLDraft    string
+
+	// cookie session shared by every send; the manager shows and clears it
+	jar           *sessionJar
+	cookiesOpen   bool
+	cookiesReveal bool
+
+	// history snapshot settings (the live values are persisted)
+	historyKeep         int  // newest entries that keep a response; 0 = 50
+	historyBodyKiB      int  // body bytes kept per entry, in KiB; 0 = 128
+	historySkipHeaders  bool // do not store response headers
+	historySkipBody     bool // do not store response bodies
+	historyNoRedact     bool // store Authorization/Cookie verbatim
+	historySettingsOpen bool
+	historyKeepText     string
+	historyBodyText     string
+	historySaveHeaders  bool
+	historySaveBody     bool
+	historyRedact       bool
 
 	// history ids: entries are updated in place (the response's status lands
 	// after the entry exists), identified by id so deletions and new sends
@@ -232,6 +265,7 @@ func newModel() *model {
 		connType:  "WebSocket",
 		splitSide: ui.SplitterState{Pos: 240},
 		split:     ui.SplitterState{Pos: 320},
+		jar:       newSessionJar(),
 	}
 	if dataPath == "" { // tests may have pinned a throwaway store already
 		dataPath = loadLocationOverride() // the user's chosen directory survives restarts
@@ -263,8 +297,20 @@ func (m *model) applyStore(data storeData) {
 	m.theme = m.buildTheme()
 	m.collections = data.Collections
 	m.history = data.History
+	if !data.HistoryNoRedact {
+		redactHistoryHeaders(m.history)
+	}
 	m.timeoutSec = max(data.TimeoutSec, 0)
 	m.timeoutText = strconv.Itoa(m.timeoutSec)
+	m.tlsSkipVerify = data.TLSSkipVerify
+	m.tlsCACert = strings.TrimSpace(data.TLSCACert)
+	m.proxyMode = normalizeProxyMode(data.ProxyMode)
+	m.proxyURL = strings.TrimSpace(data.ProxyURL)
+	m.historyKeep = min(max(data.HistoryKeep, 0), 500)
+	m.historyBodyKiB = min(max(data.HistoryBodyKiB, 0), 10240)
+	m.historySkipHeaders = data.HistorySkipHeaders
+	m.historySkipBody = data.HistorySkipBody
+	m.historyNoRedact = data.HistoryNoRedact
 	for _, s := range m.history { // ids keep growing across restarts
 		if s.ID > m.historySeq {
 			m.historySeq = s.ID

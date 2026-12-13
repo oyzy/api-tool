@@ -8,6 +8,8 @@ import (
 	cryptorand "crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -66,6 +68,15 @@ type outgoing struct {
 	Envs            []kv
 	FollowRedirects bool
 	TimeoutSec      int // 0 means the default 30s
+
+	// session and connection settings, copied from the model so the worker
+	// reads a stable snapshot: every send shares one cookie jar, and TLS and
+	// proxy choices apply to both the request and its system-proxy fallback.
+	Jar           http.CookieJar
+	TLSSkipVerify bool
+	TLSCACert     string
+	ProxyMode     string // "" / "auto" | "system" | "manual" | "none"
+	ProxyURL      string
 }
 
 // httpResult is what the worker returns to the page.
@@ -356,6 +367,102 @@ func buildURL(raw string, params []kv, envs []kv) (string, error) {
 	return u.String(), nil
 }
 
+// buildTLSConfig turns the connection settings into a TLS config. A custom
+// CA is appended to the system roots, so public and private endpoints can be
+// trusted together; an unreadable or empty PEM is an error the send reports.
+func buildTLSConfig(o *outgoing) (*tls.Config, error) {
+	path := strings.TrimSpace(o.TLSCACert)
+	if !o.TLSSkipVerify && path == "" {
+		return nil, nil
+	}
+	cfg := &tls.Config{InsecureSkipVerify: o.TLSSkipVerify}
+	if path != "" {
+		pem, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("读取 CA 证书失败: %w", err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("CA 证书无效: %s", path)
+		}
+		cfg.RootCAs = pool
+	}
+	return cfg, nil
+}
+
+// normalizeProxyMode turns a stored or edited mode into one of the four the
+// settings offer; an unknown value falls back to the historical auto mode.
+func normalizeProxyMode(mode string) string {
+	switch strings.TrimSpace(mode) {
+	case "system", "manual", "none":
+		return strings.TrimSpace(mode)
+	}
+	return "auto"
+}
+
+// proxyFuncFor maps a proxy mode to the transport's Proxy function. "auto"
+// (the zero value) stays direct here; doRequest retries through the system
+// proxy only when the direct connection fails.
+func proxyFuncFor(mode, manual string) (func(*http.Request) (*url.URL, error), error) {
+	switch strings.TrimSpace(mode) {
+	case "", "auto", "none":
+		return nil, nil
+	case "system":
+		if up := systemProxyURL(); up != nil {
+			return http.ProxyURL(up), nil
+		}
+		return http.ProxyFromEnvironment, nil
+	case "manual":
+		raw := strings.TrimSpace(manual)
+		if raw == "" {
+			return nil, fmt.Errorf("手动代理未填写地址")
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return nil, fmt.Errorf("代理地址无效: %s", raw)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, fmt.Errorf("不支持的代理协议: %s", u.Scheme)
+		}
+		return http.ProxyURL(u), nil
+	}
+	return nil, fmt.Errorf("未知的代理模式: %s", mode)
+}
+
+// newHTTPClient builds one client for a send. The same builder serves the
+// direct attempt and the system-proxy fallback, so TLS trust and cookies never
+// change between them.
+func newHTTPClient(o *outgoing, proxyMode string) (*http.Client, error) {
+	proxy, err := proxyFuncFor(proxyMode, o.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	tlsCfg, err := buildTLSConfig(o)
+	if err != nil {
+		return nil, err
+	}
+	transport := &http.Transport{Proxy: proxy, ForceAttemptHTTP2: true}
+	if tlsCfg != nil {
+		transport.TLSClientConfig = tlsCfg
+	}
+	timeout := 30 * time.Second
+	if o.TimeoutSec > 0 {
+		timeout = time.Duration(o.TimeoutSec) * time.Second
+	}
+	client := &http.Client{Timeout: timeout, Transport: transport, Jar: o.Jar}
+	if !o.FollowRedirects {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return client, nil
+}
+
 // doRequest runs one HTTP request off the paint thread. It only reads its
 // outgoing snapshot and returns a plain result; it never touches the window.
 func doRequest(ctx context.Context, o *outgoing) (httpResult, error) {
@@ -441,32 +548,26 @@ func doRequest(ctx context.Context, o *outgoing) (httpResult, error) {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 
-	timeout := 30 * time.Second
-	if o.TimeoutSec > 0 {
-		timeout = time.Duration(o.TimeoutSec) * time.Second
-	}
-	client := &http.Client{Timeout: timeout}
-	if !o.FollowRedirects {
-		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
+	client, err := newHTTPClient(o, o.ProxyMode)
+	if err != nil {
+		return httpResult{Err: err.Error()}, nil
 	}
 	start := time.Now()
 	resp, err := client.Do(req)
-	if err != nil && retryViaSystemProxy(err, req.URL) {
+	if err != nil && (o.ProxyMode == "" || o.ProxyMode == "auto") && retryViaSystemProxy(err, req.URL) {
 		// the direct connection died before it could talk HTTP: machines behind
 		// a system-wide proxy (clash & friends) need the same fallback the
 		// update checker uses
-		if up := systemProxyURL(); up != nil {
-			viaProxy := &http.Client{
-				Timeout:   timeout,
-				Transport: &http.Transport{Proxy: http.ProxyURL(up)},
-			}
-			if !o.FollowRedirects {
-				viaProxy.CheckRedirect = client.CheckRedirect
+		if viaProxy, cerr := newHTTPClient(o, "system"); cerr == nil {
+			retryReq := req
+			if req.GetBody != nil {
+				if body, berr := req.GetBody(); berr == nil {
+					retryReq = req.Clone(req.Context())
+					retryReq.Body = body
+				}
 			}
 			start = time.Now()
-			resp, err = viaProxy.Do(req)
+			resp, err = viaProxy.Do(retryReq)
 		}
 	}
 	if err != nil {

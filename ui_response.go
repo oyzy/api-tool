@@ -425,15 +425,28 @@ func (m *model) respHeadersPanel(c ui.C, theme *ui.Theme) {
 		return
 	}
 	ui.Column(c).Grow(1).Clip().Border(1, theme.Border).Radius(theme.Metrics.RadiusSurface).Background(theme.Card).Children(func() {
-		ui.Row(c).PadX(10).PadY(7).Gap(4).Background(theme.Muted).Children(func() {
+		ui.Row(c).PadX(10).PadY(7).Gap(4).Items(ui.Center).Background(theme.Muted).Children(func() {
 			ui.Text(c, "名称").Muted().FontSize(12).Width(220)
 			ui.Text(c, "值").Muted().FontSize(12).Grow(1)
+			if hasSensitiveHeader(m.t().resp.Headers) {
+				label := "显示敏感值"
+				if m.revealSensitive {
+					label = "隐藏敏感值"
+				}
+				if ui.Button(c, label).XSmall().Ghost().Clicked() {
+					m.revealSensitive = !m.revealSensitive
+				}
+			}
 		})
 		ui.Scroll(c).Grow(1).Children(func() {
 			for _, h := range m.t().resp.Headers {
+				value := h.Value
+				if sensitiveHeader(h.Key) && !m.revealSensitive {
+					value = maskHeaderValue(h.Key, value)
+				}
 				ui.Row(c).PadX(10).PadY(3).Gap(4).Children(func() {
 					ui.Text(c, h.Key).Mono().FontSize(13).Width(220).Shrink(0).Ellipsis()
-					ui.Paragraph(c, h.Value, 0).Mono().FontSize(13).Grow(1)
+					ui.Paragraph(c, value, 0).Mono().FontSize(13).Grow(1)
 				})
 			}
 		})

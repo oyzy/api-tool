@@ -490,11 +490,11 @@ func (m *model) authPanel(c ui.C, theme *ui.Theme) {
 					ui.TextField(c, &t.auth.Password, "密码", "••••••").Grow(1).Secure()
 				})
 			case "bearer":
-				ui.TextField(c, &t.auth.Token, "Token", "粘贴访问令牌，可用 {{变量}}")
+				ui.TextField(c, &t.auth.Token, "Token", "粘贴访问令牌，可用 {{变量}}").Secure()
 			case "apikey":
 				ui.Row(c).Gap(8).Children(func() {
 					ui.TextField(c, &t.auth.Key, "头名", "X-API-Key").Width(220)
-					ui.TextField(c, &t.auth.Value, "值", "").Grow(1)
+					ui.TextField(c, &t.auth.Value, "值", "").Grow(1).Secure()
 				})
 			case "":
 				emptyState(c, theme, icoLock, "无需认证", "选择 Basic、Bearer 或 API Key，请求头会自动生成")

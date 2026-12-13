@@ -180,6 +180,15 @@ func (m *model) page(c ui.C) {
 					if menu.Item("请求设置…").Clicked() {
 						c.After(func() { m.reqSettingsOpen = true })
 					}
+					if menu.Item("连接设置…").Clicked() {
+						c.After(func() { m.openConnSettings() })
+					}
+					if menu.Item("历史设置…").Clicked() {
+						c.After(func() { m.openHistorySettings() })
+					}
+					if menu.Item("Cookie 管理…").Clicked() {
+						c.After(func() { m.cookiesOpen = true })
+					}
 					menu.Separator()
 					if menu.Item("检查更新").Clicked() {
 						c.After(func() { m.updateSeq++ })
@@ -237,6 +246,9 @@ func (m *model) page(c ui.C) {
 	m.deleteCollDialog(c)
 	m.closeTabDialog(c)
 	m.reqSettingsDialog(c)
+	m.connSettingsDialog(c)
+	m.historySettingsDialog(c)
+	m.cookiesDialog(c)
 	m.dataRunDialog(c)
 	m.mockDialog(c)
 	m.batchCloseDialog(c)
