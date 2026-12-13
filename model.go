@@ -242,6 +242,15 @@ type model struct {
 	connWSMu   sync.Mutex
 	connCancel context.CancelFunc
 
+	// the handshake's auth and extra headers; the dialog edits them, so the
+	// sidebar stays compact. They are session-only like the URL and type.
+	connAuth        authConfig
+	connHeaders     []kv
+	connHeaderList  ui.ListState
+	connHeadersOpen bool
+	connBulkEdit    string
+	connBulkText    string
+
 	// 批量关闭标签: one confirmation covers a batch with dirty members
 	batchCloseOpen bool
 	batchCloseText string

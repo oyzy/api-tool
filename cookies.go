@@ -21,6 +21,15 @@ type sessionJar struct {
 	seen map[string]*url.URL
 }
 
+// cookies returns the jar's cookies for u, for protocols that do their own
+// handshake (WebSocket) instead of going through http.Client.
+func (j *sessionJar) cookies(u *url.URL) []*http.Cookie {
+	if j == nil || j.jar == nil || u == nil {
+		return nil
+	}
+	return j.jar.Cookies(u)
+}
+
 func newSessionJar() *sessionJar {
 	jar, _ := cookiejar.New(nil)
 	return &sessionJar{jar: jar, seen: map[string]*url.URL{}}

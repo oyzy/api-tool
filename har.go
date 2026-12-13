@@ -38,8 +38,9 @@ type harRequest struct {
 }
 
 type harKV struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	FileName string `json:"fileName"` // multipart file part; the path itself does not survive
 }
 
 type harPostData struct {
@@ -60,7 +61,13 @@ func parseHARFile(data []byte, fallbackName string) (importResult, error) {
 	}
 	pageTitle := map[string]string{}
 	for _, p := range f.Log.Pages {
-		pageTitle[p.ID] = sanitizePMGroup(p.Title)
+		title := strings.TrimSpace(p.Title)
+		if title == "" {
+			title = "未命名分组"
+		}
+		// a page title may carry a nested path from our own export; each
+		// segment gets the same sanitization as a Postman folder
+		pageTitle[p.ID] = oaGroupName(title)
 	}
 	fallback := sanitizePMGroup(strings.TrimSuffix(fallbackName, ".har"))
 	var res importResult
@@ -148,7 +155,7 @@ func applyHARPostData(s *savedRequest, p *harPostData) {
 			if kv.Name == "" {
 				continue
 			}
-			s.FormFields = append(s.FormFields, formField{Key: kv.Name, Value: kv.Value})
+			s.FormFields = append(s.FormFields, formField{Key: kv.Name, Value: kv.Value, IsFile: kv.FileName != ""})
 		}
 	case strings.TrimSpace(p.Text) != "":
 		s.BodyType = "text"

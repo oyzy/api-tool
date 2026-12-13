@@ -7,7 +7,7 @@ import (
 )
 
 // codeLangs are the languages a request can be copied as.
-var codeLangs = []string{"curl", "go", "javascript", "python"}
+var codeLangs = []string{"curl", "go", "javascript", "python", "java", "csharp", "php", "powershell", "httpie"}
 
 func langLabel(lang string) string {
 	switch lang {
@@ -19,6 +19,16 @@ func langLabel(lang string) string {
 		return "JavaScript"
 	case "python":
 		return "Python"
+	case "java":
+		return "Java (OkHttp)"
+	case "csharp":
+		return "C#"
+	case "php":
+		return "PHP"
+	case "powershell":
+		return "PowerShell"
+	case "httpie":
+		return "HTTPie"
 	}
 	return lang
 }
@@ -65,6 +75,16 @@ func generateCode(lang string, o *outgoing, follow bool) string {
 		return jsCode(o)
 	case "python":
 		return pythonCode(o)
+	case "java":
+		return javaCode(o)
+	case "csharp":
+		return csharpCode(o)
+	case "php":
+		return phpCode(o)
+	case "powershell":
+		return powershellCode(o)
+	case "httpie":
+		return httpieCode(o, follow)
 	}
 	return ""
 }

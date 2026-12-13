@@ -467,6 +467,20 @@ func (m *model) connPanel(c ui.C, theme *ui.Theme) {
 		// width — the width comes from the cross-axis stretch
 		ui.TextField(c, &m.connURL, "地址", "ws://127.0.0.1:9000/ws")
 		ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+			label := "请求头 / 认证"
+			if n := len(m.connHeaders); n > 0 {
+				label = fmt.Sprintf("请求头 %d", n)
+			}
+			if m.connAuth.Type != "" {
+				label += " · " + authTypeLabel(m.connAuth.Type)
+			}
+			if ui.Button(c, label).Small().Ghost().Icon(icoLock).Clicked() {
+				m.connHeadersOpen = true
+			}
+			ui.Spacer(c).Grow(1)
+			ui.Text(c, connProxyLabel(m.proxyMode, m.proxyURL)).Muted().FontSize(11).Ellipsis()
+		})
+		ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
 			if !m.connOn {
 				if ui.Button(c, "连接").Clicked() {
 					m.connConnect()

@@ -14,7 +14,22 @@ import (
 // handshake, then it echoes text frames, optionally pings first, and answers
 // the client's close.
 func wsEchoServer(t *testing.T, ping bool) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return httptest.NewServer(wsEchoHandler(ping, nil))
+}
+
+// wsEchoServerTLS is the same echo endpoint behind a self-signed certificate.
+func wsEchoServerTLS(t *testing.T, ping bool, check func(*http.Request) bool) *httptest.Server {
+	return httptest.NewTLSServer(wsEchoHandler(ping, check))
+}
+
+// wsEchoHandler is the upgrade + echo loop; check, when set, runs before the
+// upgrade so a test can assert the handshake's headers.
+func wsEchoHandler(ping bool, check func(*http.Request) bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if check != nil && !check(r) {
+			http.Error(w, "bad handshake headers", 401)
+			return
+		}
 		key := r.Header.Get("Sec-WebSocket-Key")
 		if key == "" || r.Header.Get("Upgrade") != "websocket" {
 			http.Error(w, "not a websocket handshake", 400)
@@ -61,7 +76,7 @@ func wsEchoServer(t *testing.T, ping bool) *httptest.Server {
 			}
 			_ = fin
 		}
-	}))
+	}
 }
 
 // waitConnLog drains the session events until want matches an entry or the

@@ -62,6 +62,15 @@ func (m *model) collectionList(c ui.C, theme *ui.Theme) {
 			if menu.Item("Postman 集合 v2.1…").Clicked() {
 				m.c.After(func() { m.exportPostmanToFile() })
 			}
+			if menu.Item("OpenAPI 3（JSON）…").Clicked() {
+				m.c.After(func() { m.exportOpenAPIToFile(false) })
+			}
+			if menu.Item("OpenAPI 3（YAML）…").Clicked() {
+				m.c.After(func() { m.exportOpenAPIToFile(true) })
+			}
+			if menu.Item("HAR 抓包…").Clicked() {
+				m.c.After(func() { m.exportHARToFile() })
+			}
 		})
 		if ui.Button(c, "新建分组").Small().Ghost().Icon(icoPlus).IconOnly().Tooltip("新建分组").Clicked() {
 			m.openNewGroupDialog("")

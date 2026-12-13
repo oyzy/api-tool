@@ -66,13 +66,14 @@ type oaPathItem struct {
 }
 
 type oaOperation struct {
-	OperationID string                 `json:"operationId"`
-	Summary     string                 `json:"summary"`
-	Tags        []string               `json:"tags"`
-	Parameters  []oaParameter          `json:"parameters"`
-	RequestBody *oaRequestBody         `json:"requestBody"`
-	Security    *[]map[string][]string `json:"security"`
-	Consumes    []string               `json:"consumes"`
+	OperationID   string                 `json:"operationId"`
+	Summary       string                 `json:"summary"`
+	Tags          []string               `json:"tags"`
+	Parameters    []oaParameter          `json:"parameters"`
+	RequestBody   *oaRequestBody         `json:"requestBody"`
+	Security      *[]map[string][]string `json:"security"`
+	Consumes      []string               `json:"consumes"`
+	XAPIToolGroup string                 `json:"x-apitool-group"` // exact nested folder from our own export
 }
 
 type oaParameter struct {
@@ -172,7 +173,9 @@ func parseOpenAPIFile(data []byte, fallbackName string) (importResult, error) {
 				continue
 			}
 			group := b.title
-			if len(op.Tags) > 0 {
+			if g := oaGroupName(op.XAPIToolGroup); g != "" {
+				group = g
+			} else if len(op.Tags) > 0 {
 				if tag := sanitizePMGroup(op.Tags[0]); tag != "" {
 					group = tag
 				}
@@ -209,6 +212,22 @@ func oaMethods(item oaPathItem) []oaMethod {
 		{"PATCH", item.Patch}, {"DELETE", item.Delete},
 		{"HEAD", item.Head}, {"OPTIONS", item.Options}, {"TRACE", item.Trace},
 	}
+}
+
+// oaGroupName restores a nested folder path from our x-apitool-group
+// extension; each segment keeps the same sanitization as a tag.
+func oaGroupName(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	var parts []string
+	for _, seg := range strings.Split(path, "/") {
+		if seg = sanitizePMGroup(seg); seg != "" {
+			parts = append(parts, seg)
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 func oaOperationName(method, path string, op *oaOperation) string {
@@ -256,6 +275,15 @@ func (b *oaBuilder) baseURL() string {
 
 var oaPathVar = regexp.MustCompile(`\{([^{}/]+)\}`)
 
+// oaPathPlaceholders turns a spec's {name} into the editor's {{name}}, while
+// leaving a base URL that already uses {{name}} alone.
+func oaPathPlaceholders(path string) string {
+	const open = "\x00"
+	path = strings.ReplaceAll(path, "{{", open)
+	path = oaPathVar.ReplaceAllString(path, "{{$1}}")
+	return strings.ReplaceAll(path, open, "{{")
+}
+
 // applyParameters fills the URL's path placeholders, the query table and the
 // header table. Path-level parameters are overridden by operation-level ones
 // with the same name and location, as the spec says.
@@ -283,7 +311,7 @@ func (b *oaBuilder) applyParameters(s *savedRequest, path string, item oaPathIte
 		}
 	}
 	// whatever the document did not give an example for stays editable
-	url = oaPathVar.ReplaceAllString(url, "{{$1}}")
+	url = oaPathPlaceholders(url)
 	s.URL = url
 }
 

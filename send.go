@@ -230,13 +230,18 @@ func (m *model) toOutgoing(s savedRequest, follow bool, envs []kv) *outgoing {
 	auth := m.requestAuth(s.Auth, s.Group) // its own auth, or the folder's
 	headers := authHeaders(auth, envs)     // the auth panel's headers, before the user's own
 	headers = append(headers, append([]kv(nil), s.Headers...)...)
+	bodyType, body := s.BodyType, s.Body
+	if bodyType == "graphql" {
+		// the wire sees the composed JSON, exactly like the editor's send
+		bodyType, body = "json", composeGraphQL(s.GqlQuery, s.GqlVars)
+	}
 	return &outgoing{
 		Method:          s.Method,
 		URL:             s.URL,
 		Params:          append([]kv(nil), s.Params...),
 		Headers:         headers,
-		BodyType:        s.BodyType,
-		Body:            s.Body,
+		BodyType:        bodyType,
+		Body:            body,
 		FormFields:      append([]formField(nil), s.FormFields...),
 		Envs:            append([]kv(nil), envs...),
 		FollowRedirects: follow,

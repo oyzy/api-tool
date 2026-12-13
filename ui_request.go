@@ -273,11 +273,11 @@ func (m *model) requestPanel(c ui.C, theme *ui.Theme) {
 		})
 		switch m.t().reqTab {
 		case "参数":
-			m.kvPanel(c, theme, &m.t().paramList, &m.t().params, "添加参数", "参数")
+			m.kvPanel(c, theme, &m.t().paramList, &m.t().params, "添加参数", "参数", &m.t().bulkEdit, &m.t().bulkText)
 		case "认证":
 			m.authPanel(c, theme)
 		case "请求头":
-			m.kvPanel(c, theme, &m.t().headerList, &m.t().headers, "添加请求头", "请求头")
+			m.kvPanel(c, theme, &m.t().headerList, &m.t().headers, "添加请求头", "请求头", &m.t().bulkEdit, &m.t().bulkText)
 		case "请求体":
 			m.bodyPanel(c, theme)
 		case "断言":
@@ -289,7 +289,7 @@ func (m *model) requestPanel(c ui.C, theme *ui.Theme) {
 // kvPanel declares an editable key-value table, Postman-style: a bordered
 // container with a 键/值 header, rows whose delete shows on hover, and a + row
 // at its foot.
-func (m *model) kvPanel(c ui.C, theme *ui.Theme, state *ui.ListState, items *[]kv, addLabel, bulkKey string) {
+func (m *model) kvPanel(c ui.C, theme *ui.Theme, state *ui.ListState, items *[]kv, addLabel, bulkKey string, bulkEdit, bulkText *string) {
 	ui.Column(c).Grow(1).Clip().Border(1, theme.Border).Radius(theme.Metrics.RadiusSurface).Background(theme.Card).Children(func() {
 		ui.Row(c).PadX(10).PadY(7).Gap(4).Background(theme.Muted).Children(func() {
 			ui.Text(c, "").Width(24)
@@ -297,26 +297,26 @@ func (m *model) kvPanel(c ui.C, theme *ui.Theme, state *ui.ListState, items *[]k
 			ui.Text(c, "值").Muted().FontSize(12).Grow(1)
 			// the buttons live in the header band: below a growing textarea
 			// they would be pushed past the card's clip and out of reach
-			if m.t().bulkEdit == bulkKey {
+			if *bulkEdit == bulkKey {
 				if ui.Button(c, "应用").Small().Ghost().Tooltip("把文本写回表格").Clicked() {
-					c.After(func() { m.applyBulkEdit(bulkKey, items) })
+					c.After(func() { m.applyBulkEdit(bulkKey, items, bulkEdit, bulkText) })
 				}
 				if ui.Button(c, "取消").Small().Ghost().Clicked() {
-					c.After(func() { m.t().bulkEdit = "" })
+					c.After(func() { *bulkEdit = "" })
 				}
 			} else {
 				if ui.Button(c, "批量").Small().Ghost().Tooltip("按行批量编辑：一行一条 键: 值").Clicked() {
-					c.After(func() { m.toggleBulkEdit(bulkKey, items) })
+					c.After(func() { m.toggleBulkEdit(bulkKey, items, bulkEdit, bulkText) })
 				}
 			}
 			// the delete column's reservation: a fixed-width blank, not a
 			// Spacer — a Spacer always grows and would squeeze the columns
 			ui.Text(c, "").Width(32)
 		})
-		if m.t().bulkEdit == bulkKey {
+		if *bulkEdit == bulkKey {
 			// Postman's bulk edit: the table steps aside for a plain textarea,
 			// one "key: value" pair per line (enabled rows only)
-			ui.TextArea(c, &m.t().bulkText, "批量编辑", "token: abc123\ntrace: on").Grow(1).Mono()
+			ui.TextArea(c, bulkText, "批量编辑", "token: abc123\ntrace: on").Grow(1).Mono()
 			return
 		}
 		if len(*items) == 0 {
@@ -346,23 +346,23 @@ func (m *model) kvPanel(c ui.C, theme *ui.Theme, state *ui.ListState, items *[]k
 // toggleBulkEdit enters a table's bulk-edit mode with the enabled rows as
 // text, or (the table already being edited) leaves it via the same commit
 // 应用 runs.
-func (m *model) toggleBulkEdit(key string, items *[]kv) {
-	if m.t().bulkEdit == key {
-		m.applyBulkEdit(key, items)
+func (m *model) toggleBulkEdit(key string, items *[]kv, edit, text *string) {
+	if *edit == key {
+		m.applyBulkEdit(key, items, edit, text)
 		return
 	}
-	m.t().bulkEdit = key
-	m.t().bulkText = buildBulkText(*items)
+	*edit = key
+	*text = buildBulkText(*items)
 }
 
 // applyBulkEdit replaces the table with what the textarea holds, then leaves
 // bulk mode. Only enabled rows round-trip — the same rule Postman applies.
-func (m *model) applyBulkEdit(key string, items *[]kv) {
-	if m.t().bulkEdit != key {
+func (m *model) applyBulkEdit(key string, items *[]kv, edit, text *string) {
+	if *edit != key {
 		return
 	}
-	*items = parseBulkLines(m.t().bulkText)
-	m.t().bulkEdit = ""
+	*items = parseBulkLines(*text)
+	*edit = ""
 }
 
 // buildBulkText renders the enabled rows as "key: value" lines.

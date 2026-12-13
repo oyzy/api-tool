@@ -773,6 +773,38 @@ func (m *model) groupAuthDialog(c ui.C) {
 	})
 }
 
+// connHeadersDialog edits the auth and extra headers the WebSocket/SSE
+// handshake carries. They are session-only, like the connection URL.
+func (m *model) connHeadersDialog(c ui.C) {
+	ui.Modal(c, &m.connHeadersOpen, "连接请求头与认证", func() {
+		ui.Column(c).Gap(8).Height(380).Children(func() {
+			ui.Row(c).Gap(8).Items(ui.Center).Children(func() {
+				ui.Text(c, "认证").Muted().FontSize(12)
+				ui.Choice(c, &m.connAuth.Type, connAuthTypes, authTypeLabel)
+				switch m.connAuth.Type {
+				case "basic":
+					ui.TextField(c, &m.connAuth.Username, "用户名", "username").Grow(1)
+					ui.TextField(c, &m.connAuth.Password, "密码", "••••••").Grow(1).Secure()
+				case "bearer":
+					ui.TextField(c, &m.connAuth.Token, "Token", "粘贴访问令牌").Grow(1).Secure()
+				case "apikey":
+					ui.TextField(c, &m.connAuth.Key, "头名", "X-API-Key").Width(180)
+					ui.TextField(c, &m.connAuth.Value, "值", "").Grow(1).Secure()
+				default:
+					ui.Text(c, "OAuth2 可添加 Authorization 请求头；下面的表格与设置里的代理/TLS 一起作用于握手。").Muted().FontSize(12).Grow(1).Ellipsis()
+				}
+			})
+			m.kvPanel(c, c.Theme(), &m.connHeaderList, &m.connHeaders, "添加请求头", "连接请求头", &m.connBulkEdit, &m.connBulkText)
+		})
+	}, func() {
+		ui.Row(c).Justify(ui.End).Children(func() {
+			if ui.Button(c, "完成").Clicked() {
+				m.connHeadersOpen = false
+			}
+		})
+	})
+}
+
 // envDialog renames the environment set the dialog was opened for.
 func (m *model) envDialog(c ui.C) {
 	ui.Modal(c, &m.envOpen, "重命名环境", func() {

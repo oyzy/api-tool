@@ -270,6 +270,7 @@ func (m *model) page(c ui.C) {
 	m.closeTabDialog(c)
 	m.reqSettingsDialog(c)
 	m.connSettingsDialog(c)
+	m.connHeadersDialog(c)
 	m.historySettingsDialog(c)
 	m.cookiesDialog(c)
 	m.dataRunDialog(c)
